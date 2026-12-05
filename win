@@ -1350,13 +1350,13 @@ if (-not ('LibRow' -as [type])) { Add-Type -TypeDefinition @'
 public class LibRow {
   public string Path { get; set; } public string Name { get; set; } public string Type { get; set; }
   public long Size { get; set; } public string SizeText { get; set; } public string Dir { get; set; }
-  public string ModText { get; set; } public System.DateTime Modified { get; set; }
+  public string ModText { get; set; } public System.DateTime Modified { get; set; } public bool Manual { get; set; }
 }
 '@ }
-$Script:LibFiles = @(); $Script:LibCancel = $false
+$Script:LibFiles = [LibRow[]]@(); $Script:LibCancel = $false
 $Script:ConfigFile = Join-Path $Script:Root 'config.json'
 function Get-Config { if (Test-Path $Script:ConfigFile) { try { return (Get-Content $Script:ConfigFile -Raw | ConvertFrom-Json) } catch {} }; return ([pscustomobject]@{}) }
-function Set-ConfigValue { param($Name,$Value) $c = Get-Config; $c | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force; $c | ConvertTo-Json | Set-Content $Script:ConfigFile -Encoding UTF8 }
+function Set-ConfigValue { param($Name,$Value) $c = Get-Config; $c | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force; $c | ConvertTo-Json -Depth 5 | Set-Content $Script:ConfigFile -Encoding UTF8 }
 
 function Format-Size { param([double]$b) if ($b -ge 1GB) { '{0:N2} GB' -f ($b/1GB) } elseif ($b -ge 1MB) { '{0:N1} MB' -f ($b/1MB) } else { '{0:N0} KB' -f ($b/1KB) } }
 function Get-LibType { param([string]$Name)
@@ -1816,6 +1816,7 @@ function Get-AnyBurnExe { foreach ($p in "$env:ProgramFiles\AnyBurn\AnyBurn.exe"
          <DockPanel Margin="8,22,6,6"><TextBlock Text="LOCATIONS" Foreground="#FF7C879C" FontSize="11" FontWeight="SemiBold"/></DockPanel>
          <StackPanel x:Name="LibDrives"/>
          <Button x:Name="BtnLibBrowse" Style="{StaticResource SideBtn}"><StackPanel Orientation="Horizontal"><Path Data="M3,5 L8,5 L10,7 L17,7 L17,15 L3,15 Z" Stroke="#FF8B8CF7" StrokeThickness="1.6" Width="18" Height="18" Stretch="Uniform" Margin="0,0,10,0"/><TextBlock Text="Browse folder..." VerticalAlignment="Center" Foreground="#FFB9C3F8"/></StackPanel></Button>
+         <Button x:Name="BtnLibAdd" Style="{StaticResource SideBtn}"><StackPanel Orientation="Horizontal"><Path Data="M10,3 L10,17 M3,10 L17,10" Stroke="#FF34D399" StrokeThickness="1.8" Width="18" Height="18" Stretch="Uniform" Margin="0,0,10,0"/><TextBlock x:Name="LibAddText" Text="Add files manually..." VerticalAlignment="Center" Foreground="#FFA7F3D0"/></StackPanel></Button>
          <TextBlock Text="OPTIONS" Foreground="#FF7C879C" FontSize="11" FontWeight="SemiBold" Margin="8,22,6,6"/>
          <CheckBox x:Name="LibRecurse" Content="Include subfolders" IsChecked="True" Foreground="#FFC9D1E0" Margin="10,2,0,0"/>
         </StackPanel></ScrollViewer>
@@ -2105,6 +2106,7 @@ $ui.BtnMagnet.Add_Click({ $l = $ui.MagnetBox.Text.Trim(); Invoke-Gated -Title 'O
 
 # ---- My Library ----
 $Script:LibType = ''; $Script:LibSize = ''; $Script:LibSortKey = 'Name'; $Script:LibSortDesc = $false
+$Script:LibAddLabel = @{ ''='Add files manually...'; 'ISO'='Add ISO manually...'; 'Installer'='Add installer manually...'; 'Archive'='Add archive manually...'; 'Torrent'='Add torrent manually...' }
 $Script:LibTypeTitle = @{ ''='All files'; 'ISO'='ISO images'; 'Installer'='Installers'; 'Archive'='Archives'; 'Torrent'='Torrents' }
 $Script:LibEmptyMsg = 'Choose your HDD under Locations (or Browse folder) and press Scan.'
 
@@ -2143,6 +2145,7 @@ function Show-LibraryList {
     $ui.LibList.ItemsSource = $list
     $total = ($sorted | Measure-Object Size -Sum).Sum
     $ui.LibTitle.Text = $Script:LibTypeTitle[$Script:LibType]
+    $ui.LibAddText.Text = $Script:LibAddLabel[$Script:LibType]
     $ui.LibSubtitle.Text = if ($Script:LibFiles.Count -eq 0) { 'Pick a location on the left and press Scan' } else { "$($sorted.Count) item(s)  |  $(Format-Size $total)" }
     $ui.LibStatus.Text = "$($sorted.Count) shown  |  $($Script:LibFiles.Count) scanned"
     $ui.LibEmpty.Visibility = if ($sorted.Count -eq 0) { 'Visible' } else { 'Collapsed' }
@@ -2164,7 +2167,8 @@ function Start-LibraryScan {
     $ui.LibPath.Text = $root; Set-ConfigValue 'LibPath' $root; Write-Log "Scanning $root ..."
     $ui.BtnLibScan.IsEnabled = $false; $ui.LibProg.IsIndeterminate = $true; $ui.LibEmptyTitle.Text = 'Scanning...'; $ui.LibEmptySub.Text = $root
     try {
-        $Script:LibFiles = @(Find-LibraryFiles $root ([bool]$ui.LibRecurse.IsChecked))
+        $found = Find-LibraryFiles $root ([bool]$ui.LibRecurse.IsChecked)
+        $m = Merge-LibFiles $found.ToArray(); $Script:LibFiles = [LibRow[]]$m.ToArray()
     } catch { Write-Log "Scan error: $($_.Exception.Message)" 'ERROR'; Write-ErrorReport 'Library scan' $_ }
     finally { $ui.BtnLibScan.IsEnabled = $true; $ui.LibProg.IsIndeterminate = $false }
     try { $d = New-Object IO.DriveInfo ($root.Substring(0,1)); $ui.LibFree.Text = ("{0}:  {1:N0} GB free of {2:N0} GB" -f $d.Name.Substring(0,2),($d.AvailableFreeSpace/1GB),($d.TotalSize/1GB)) } catch { $ui.LibFree.Text = '' }
@@ -2203,7 +2207,7 @@ $ui.LibList.Add_MouseDoubleClick({ $f = $ui.LibList.SelectedItem; if ($f) { Invo
 $ui.LibList.Add_SelectionChanged({
     $ui.LibBtns.Children.Clear(); $f = [LibRow]$ui.LibList.SelectedItem
     if (-not $f) { $ui.LibActionBar.Visibility = 'Collapsed'; return }
-    $ui.LibActionBar.Visibility = 'Visible'; $ui.LibInfo.Text = "$($f.Name)  -  $($f.SizeText)"; $ui.LibInfo2.Text = $f.Path
+    $ui.LibActionBar.Visibility = 'Visible'; $ui.LibInfo.Text = "$($f.Name)  -  $($f.SizeText)$(if ($f.Manual) { '  (added manually)' })"; $ui.LibInfo2.Text = $f.Path
     $ui.LibArgs.Visibility = if ($f.Type -in 'Installer','Archive') { 'Visible' } else { 'Collapsed' }
     $ui.LibArgs.ToolTip = if ($f.Type -eq 'Archive') { 'Archive password (leave empty if none)' } else { 'Installer arguments (optional, e.g. /S or /quiet)' }
     switch ($f.Type) {
@@ -2220,8 +2224,47 @@ $ui.LibList.Add_SelectionChanged({
             Invoke-Gated -Title "Extract $($f.Name)" -Summary "To $dest" -Work { Expand-LibArchive $f.Path $dest $pw }.GetNewClosure() } }
       'Torrent' { New-LibButton 'Open in torrent client' { Invoke-LibPrimary ([LibRow]$ui.LibList.SelectedItem) } 'Accent' } }
     New-LibButton 'SHA-256' { $f = [LibRow]$ui.LibList.SelectedItem; $h = Get-FileHashUi $f.Path; Write-Log "SHA-256 $($f.Name): $h" 'OK'; [Windows.Clipboard]::SetText($h) }
+    if ($f.Manual) { New-LibButton 'Remove from list' { $f = [LibRow]$ui.LibList.SelectedItem; if ($f) { $Script:LibManual = @($Script:LibManual | ? { $_.Path -ine $f.Path }); Save-LibManual; $m = Merge-LibFiles $Script:LibFiles; $Script:LibFiles = [LibRow[]]$m.ToArray(); Update-LibCounts; Show-LibraryList; Write-Log "Removed from the library list (the file itself was not touched): $($f.Name)" 'OK' } } 'Danger' }
     New-LibButton 'Show in Explorer' { $f = [LibRow]$ui.LibList.SelectedItem; Start-Process explorer.exe "/select,`"$($f.Path)`"" }
     New-LibButton 'Copy path' { [Windows.Clipboard]::SetText(([LibRow]$ui.LibList.SelectedItem).Path); Write-Log 'Path copied.' 'OK' } })
+# ---- Manually added files (kept in config.json; only the path is stored, nothing is copied or changed) ----
+$Script:LibManual = @()
+function Save-LibManual { Set-ConfigValue 'LibManual' @($Script:LibManual | % { [pscustomobject]@{ Path=[string]$_.Path; Type=[string]$_.Type } }) }
+function New-ManualRow { param([string]$Path,[string]$Type)
+    $fi = New-Object IO.FileInfo $Path
+    $r = New-Object LibRow; $r.Path=$Path; $r.Name=$fi.Name; $r.Type=$Type; $r.Size=$fi.Length; $r.SizeText=(Format-Size $fi.Length); $r.Dir=$fi.DirectoryName
+    $r.Modified=$fi.LastWriteTime; $r.ModText=$fi.LastWriteTime.ToString('yyyy-MM-dd'); $r.Manual=$true; return $r }
+function Merge-LibFiles { param($Scanned)
+    $list = New-Object 'System.Collections.Generic.List[LibRow]'; $seen = @{}
+    foreach ($r in $Scanned) { if ($r -and -not $r.Manual) { $seen[$r.Path.ToLower()] = $true; $list.Add($r) } }
+    foreach ($m in $Script:LibManual) {
+        if ($seen.ContainsKey(([string]$m.Path).ToLower())) { continue }
+        if (Test-Path -LiteralPath $m.Path -PathType Leaf) { try { $list.Add((New-ManualRow $m.Path $m.Type)) } catch {} } }
+    return ,$list }
+function Add-LibManualFiles {
+    $t = $Script:LibType
+    $d = New-Object Windows.Forms.OpenFileDialog; $d.Multiselect = $true
+    $exts = @($Script:LibExt.GetEnumerator() | ? { (-not $t) -or $_.Value -eq $t } | % { "*.$($_.Key)" })
+    $label = if ($t) { $Script:LibTypeTitle[$t] } else { 'Supported files' }
+    $d.Title = if ($t) { "Add $label manually" } else { 'Add files to My Library' }
+    $d.Filter = "$label|$($exts -join ';')|All files|*.*"
+    if ($d.ShowDialog() -ne 'OK') { return }
+    $n = 0; $skipped = 0
+    foreach ($p in $d.FileNames) {
+        $type = if ($t) { $t } else { Get-LibType ([IO.Path]::GetFileName($p)) }
+        if (-not $type) { $skipped++; continue }
+        if (@($Script:LibManual | ? { $_.Path -ieq $p }).Count) { continue }
+        $Script:LibManual += [pscustomobject]@{ Path=$p; Type=$type }; $n++ }
+    Save-LibManual
+    $m = Merge-LibFiles $Script:LibFiles; $Script:LibFiles = [LibRow[]]$m.ToArray()
+    Update-LibCounts; Show-LibraryList
+    if ($n) { Write-Log "Added $n file(s) to My Library$(if ($t) { " as $label" })." 'OK' }
+    if ($skipped) { Write-Log "$skipped file(s) skipped: unknown type. Pick a category (ISO images, Installers, Archives or Torrents) on the left first, then add them." 'WARN' } }
+$ui.BtnLibAdd.Add_Click({ Add-LibManualFiles })
+$cm = (Get-Config).LibManual
+if ($cm) { $Script:LibManual = @($cm | % { [pscustomobject]@{ Path=[string]$_.Path; Type=[string]$_.Type } }) }
+$m = Merge-LibFiles @(); $Script:LibFiles = [LibRow[]]$m.ToArray(); Update-LibCounts
+
 Update-DriveList
 $cfgPath = (Get-Config).LibPath; if ($cfgPath -and (Test-Path -LiteralPath $cfgPath)) { $ui.LibPath.Text = $cfgPath }
 Show-LibraryList
