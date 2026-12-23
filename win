@@ -6,7 +6,7 @@
 #>
 #requires -Version 5.1
 $ErrorActionPreference = 'Continue'
-$Script:Version = '4.1.0'
+$Script:Version = '4.2.0'
 $Script:Root    = Join-Path $env:ProgramData 'SysPrepX'
 $Script:LogDir  = Join-Path $Script:Root 'logs'
 $Script:UndoFile= Join-Path $Script:Root 'undo.json'
@@ -2741,6 +2741,32 @@ function Get-AnyBurnExe { foreach ($p in "$env:ProgramFiles\AnyBurn\AnyBurn.exe"
     </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
   </Style>
 
+  <Style x:Key="CleanCheck" TargetType="CheckBox">
+   <Setter Property="Foreground" Value="#FFE6EAF2"/><Setter Property="FontSize" Value="13"/><Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
+    <StackPanel Orientation="Horizontal" Background="Transparent">
+     <Border x:Name="box" Width="17" Height="17" CornerRadius="4" BorderThickness="1.3" BorderBrush="#FF3A4766" Margin="0,0,9,0" VerticalAlignment="Center">
+      <Path x:Name="tick" Data="M3,8.5 L6.5,12 L13.5,4" Stroke="White" StrokeThickness="1.8" Visibility="Collapsed"/></Border>
+     <ContentPresenter VerticalAlignment="Center"/></StackPanel>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="box" Property="BorderBrush" Value="#FF8B8CF7"/></Trigger>
+     <Trigger Property="IsChecked" Value="True"><Setter TargetName="box" Property="Background" Value="#FF5B5BF0"/><Setter TargetName="box" Property="BorderBrush" Value="#FF5B5BF0"/><Setter TargetName="tick" Property="Visibility" Value="Visible"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger>
+    </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="ScanBtn" TargetType="Button">
+   <Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="White"/><Setter Property="FontSize" Value="40"/><Setter Property="FontWeight" Value="Light"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+    <Grid>
+     <Ellipse x:Name="disc"><Ellipse.Fill><RadialGradientBrush GradientOrigin="0.5,0.25" Center="0.5,0.45" RadiusX="0.75" RadiusY="0.75">
+       <GradientStop Color="#FF8B5CF6" Offset="0"/><GradientStop Color="#FF4F46E5" Offset="0.55"/><GradientStop Color="#FF1E2A78" Offset="1"/></RadialGradientBrush></Ellipse.Fill></Ellipse>
+     <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="disc" Property="Opacity" Value="0.88"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.7"/></Trigger>
+    </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+  </Style>
+
   <Style x:Key="ActionCard" TargetType="Button">
    <Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="4"/>
    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
@@ -2801,6 +2827,7 @@ function Get-AnyBurnExe { foreach ($p in "$env:ProgramFiles\AnyBurn\AnyBurn.exe"
       <RadioButton x:Name="NavWin11" Style="{StaticResource NavItem}" GroupName="nav"><StackPanel Orientation="Horizontal"><Path Data="M3,3 L9,3 L9,9 L3,9 Z M11,3 L17,3 L17,9 L11,9 Z M3,11 L9,11 L9,17 L3,17 Z M11,11 L17,11 L17,17 L11,17 Z" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" StrokeThickness="1.6" Width="18" Height="18" Stretch="Uniform" StrokeLineJoin="Round" Margin="0,0,11,0" VerticalAlignment="Center"/><TextBlock Text="Win11 Creator" FontSize="13.5" VerticalAlignment="Center"/></StackPanel></RadioButton>
       <RadioButton x:Name="NavNet" Style="{StaticResource NavItem}" GroupName="nav"><StackPanel Orientation="Horizontal"><Path Data="M10,2 A8,8 0 1 1 10,18 A8,8 0 1 1 10,2 M2,10 L18,10 M10,2 C6,6 6,14 10,18 M10,2 C14,6 14,14 10,18" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" StrokeThickness="1.6" Width="18" Height="18" Stretch="Uniform" StrokeLineJoin="Round" Margin="0,0,11,0" VerticalAlignment="Center"/><TextBlock Text="Network Tools" FontSize="13.5" VerticalAlignment="Center"/></StackPanel></RadioButton>
       <RadioButton x:Name="NavRepair" Style="{StaticResource NavItem}" GroupName="nav"><StackPanel Orientation="Horizontal"><Path Data="M10,2 L17,5 L17,10 C17,14 13,17 10,18 C7,17 3,14 3,10 L3,5 Z M7,10 L9,12 L13,8" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" StrokeThickness="1.6" Width="18" Height="18" Stretch="Uniform" StrokeLineJoin="Round" Margin="0,0,11,0" VerticalAlignment="Center"/><TextBlock Text="System Repair" FontSize="13.5" VerticalAlignment="Center"/></StackPanel></RadioButton>
+      <RadioButton x:Name="NavCleaner" Style="{StaticResource NavItem}" GroupName="nav"><StackPanel Orientation="Horizontal"><Path Data="M17,3 L10,10 M8.5,8.5 L11.5,11.5 L7,17 L2.5,15.5 Z M5,13 L7,15" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" StrokeThickness="1.6" Width="18" Height="18" Stretch="Uniform" StrokeLineJoin="Round" Margin="0,0,11,0" VerticalAlignment="Center"/><TextBlock Text="PC Cleaner" FontSize="13.5" VerticalAlignment="Center"/></StackPanel></RadioButton>
       <TextBlock Text="MEDIA &amp; SETUP" Foreground="#FF5F6A82" FontSize="10.5" FontWeight="SemiBold" Margin="10,16,0,5"/>
       <RadioButton x:Name="NavSetup" Style="{StaticResource NavItem}" GroupName="nav"><StackPanel Orientation="Horizontal"><Path Data="M10,2 L17,6 L17,14 L10,18 L3,14 L3,6 Z M3,6 L10,10 L17,6 M10,10 L10,18" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" StrokeThickness="1.6" Width="18" Height="18" Stretch="Uniform" StrokeLineJoin="Round" Margin="0,0,11,0" VerticalAlignment="Center"/><TextBlock Text="Office / Windows" FontSize="13.5" VerticalAlignment="Center"/></StackPanel></RadioButton>
       <RadioButton x:Name="NavTorrent" Style="{StaticResource NavItem}" GroupName="nav"><StackPanel Orientation="Horizontal"><Path Data="M5,3 L5,10 A5,5 0 0 0 15,10 L15,3 L12,3 L12,10 A2,2 0 0 1 8,10 L8,3 Z" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}" StrokeThickness="1.6" Width="18" Height="18" Stretch="Uniform" StrokeLineJoin="Round" Margin="0,0,11,0" VerticalAlignment="Center"/><TextBlock Text="Torrent" FontSize="13.5" VerticalAlignment="Center"/></StackPanel></RadioButton>
@@ -2887,6 +2914,34 @@ function Get-AnyBurnExe { foreach ($p in "$env:ProgramFiles\AnyBurn\AnyBurn.exe"
     <Border x:Name="TabWin11" Visibility="Collapsed" CornerRadius="12" BorderBrush="#FF1B2332" BorderThickness="1" Background="{StaticResource Panel}"><ScrollViewer VerticalScrollBarVisibility="Auto" Padding="8"><StackPanel x:Name="W11Host"/></ScrollViewer></Border>
     <Border x:Name="TabNet" Visibility="Collapsed" CornerRadius="12" BorderBrush="#FF1B2332" BorderThickness="1" Background="{StaticResource Panel}"><ScrollViewer VerticalScrollBarVisibility="Auto" Padding="8"><StackPanel x:Name="NetHost"/></ScrollViewer></Border>
     <Border x:Name="TabRepair" Visibility="Collapsed" CornerRadius="12" BorderBrush="#FF1B2332" BorderThickness="1" Background="{StaticResource Panel}"><ScrollViewer VerticalScrollBarVisibility="Auto" Padding="8"><StackPanel x:Name="RepHost"/></ScrollViewer></Border>
+
+    <!-- PC CLEANER -->
+    <Border x:Name="TabCleaner" Visibility="Collapsed" CornerRadius="12" BorderBrush="#FF1B2332" BorderThickness="1">
+     <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#FF0C1228" Offset="0"/><GradientStop Color="#FF0D1219" Offset="0.75"/></LinearGradientBrush></Border.Background>
+     <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="18,14">
+      <StackPanel HorizontalAlignment="Stretch">
+       <Grid Width="270" Height="270" HorizontalAlignment="Center" Margin="0,6,0,6">
+        <Ellipse Width="262" Height="262"><Ellipse.Fill><RadialGradientBrush><GradientStop Color="#335B5BF0" Offset="0.6"/><GradientStop Color="#005B5BF0" Offset="1"/></RadialGradientBrush></Ellipse.Fill></Ellipse>
+        <Ellipse Width="232" Height="232" Stroke="#FF1A2350" StrokeThickness="10" Fill="Transparent"/>
+        <Ellipse x:Name="CleanArc" Width="232" Height="232" StrokeThickness="10" Fill="Transparent" StrokeDashArray="69.74,1000" RenderTransformOrigin="0.5,0.5">
+         <Ellipse.Stroke><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#FF38BDF8" Offset="0"/><GradientStop Color="#FF5B5BF0" Offset="0.6"/><GradientStop Color="#FF8B5CF6" Offset="1"/></LinearGradientBrush></Ellipse.Stroke>
+         <Ellipse.RenderTransform><RotateTransform Angle="-90"/></Ellipse.RenderTransform>
+         <Ellipse.Effect><DropShadowEffect Color="#FF5B5BF0" BlurRadius="22" ShadowDepth="0" Opacity="0.85"/></Ellipse.Effect></Ellipse>
+        <Button x:Name="BtnCleanScan" Style="{StaticResource ScanBtn}" Width="196" Height="196" Content="SCAN"/>
+       </Grid>
+       <TextBlock x:Name="CleanStatus" Text="Choose what to check, then press SCAN. Nothing is changed until you press CLEAN." Foreground="{StaticResource Txt}" FontSize="13.5" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap"/>
+       <TextBlock x:Name="CleanSummary" Text="" Foreground="#FF8B8CF7" FontSize="15" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,4,0,0"/>
+       <Button x:Name="BtnCleanCancel" Content="Cancel" Style="{StaticResource Neon}" Width="110" HorizontalAlignment="Center" Margin="0,8,0,0" Visibility="Collapsed"/>
+       <Border Height="1" Background="#FF1B2332" Margin="0,16,0,12"/>
+       <CheckBox x:Name="CleanAll" Content="Select All" Style="{StaticResource CleanCheck}" Margin="0,0,0,12"/>
+       <UniformGrid x:Name="CleanGrid" Columns="4"/>
+       <Border Height="1" Background="#FF1B2332" Margin="0,4,0,12"/>
+       <StackPanel Orientation="Horizontal">
+        <Button x:Name="BtnCleanUndo" Content="Undo optimizations" Style="{StaticResource Neon}" Margin="0,0,8,0"/>
+        <Button x:Name="BtnCleanFolder" Content="Open backups folder" Style="{StaticResource Neon}"/></StackPanel>
+       <TextBlock Text="Scan only reads. CLEAN asks you to confirm, then your Windows password, and creates a restore point first. Registry keys and shortcuts are backed up before anything is removed." Foreground="{StaticResource Dim}" FontSize="11.5" TextWrapping="Wrap" Margin="0,10,0,0"/>
+      </StackPanel></ScrollViewer></Border>
+
 
     <!-- OFFICE / WINDOWS -->
     <Border x:Name="TabSetup" Visibility="Collapsed" CornerRadius="12" BorderBrush="#FF1B2332" BorderThickness="1" Background="{StaticResource Panel}">
@@ -3409,7 +3464,7 @@ $cfgPath = (Get-Config).LibPath; if ($cfgPath -and (Test-Path -LiteralPath $cfgP
 Show-LibraryList
 
 # ---- Tabs, category chips, search ----
-$tabs = @{ NavInstall='TabInstall'; NavTweaks='TabTweaks'; NavConfig='TabConfig'; NavUpdates='TabUpdates'; NavWin11='TabWin11'; NavNet='TabNet'; NavRepair='TabRepair'; NavSetup='TabSetup'; NavTorrent='TabTorrent'; NavLibrary='TabLibrary' }
+$tabs = @{ NavInstall='TabInstall'; NavTweaks='TabTweaks'; NavConfig='TabConfig'; NavUpdates='TabUpdates'; NavWin11='TabWin11'; NavNet='TabNet'; NavRepair='TabRepair'; NavCleaner='TabCleaner'; NavSetup='TabSetup'; NavTorrent='TabTorrent'; NavLibrary='TabLibrary' }
 function Build-Chips { param([string[]]$Cats,[scriptblock]$OnPick)
     $ui.ChipBar.Children.Clear()
     $all = New-Object Windows.Controls.RadioButton; $all.Content='All'; $all.IsChecked=$true; $all.GroupName='chip'; $all.Style=$Script:Win.FindResource('Chip'); $all.Tag=''
@@ -3431,11 +3486,11 @@ $Script:PageInfo = @{
   NavConfig=@('Config','Windows features, defaults and system configuration'); NavUpdates=@('Updates','Windows Update, drivers and app upgrades')
   NavWin11=@('Win11 Creator','Bypass checks, build install media and prepare Windows 11'); NavNet=@('Network Tools','Reset, repair and diagnose your connection')
   NavRepair=@('System Repair','SFC, DISM, BSOD repair and disk checks'); NavSetup=@('Office / Windows','Download and install official Office and Windows')
-  NavTorrent=@('Torrent','Torrent clients and magnet links'); NavLibrary=@('My Library','Your ISOs, installers, archives and torrents from a drive or folder') }
+  NavCleaner=@('PC Cleaner','Scan and clean junk, privacy traces, registry, startup and more'); NavTorrent=@('Torrent','Torrent clients and magnet links'); NavLibrary=@('My Library','Your ISOs, installers, archives and torrents from a drive or folder') }
 function Switch-Tab { param([string]$Nav)
     $Script:CurrentTab = $Nav
     foreach ($k in $tabs.Keys) { $ui[$tabs[$k]].Visibility = if ($k -eq $Nav) {'Visible'} else {'Collapsed'} }
-    $ui.Search.Text = ''; $ui.SearchBox.Visibility = $(if ($Nav -eq 'NavLibrary') {'Collapsed'} else {'Visible'})
+    $ui.Search.Text = ''; $ui.SearchBox.Visibility = $(if ($Nav -in 'NavLibrary','NavCleaner') {'Collapsed'} else {'Visible'})
     $pi = $Script:PageInfo[$Nav]; if ($pi) { $ui.PageTitle.Text = $pi[0]; $ui.PageSubtitle.Text = $pi[1] }
     switch ($Nav) {
         'NavInstall' { $ui.ChipScroll.Visibility='Visible'; Build-Chips (@($Script:AppSections.Keys | Sort { $Script:AppCats.IndexOf($_) })) { Apply-AppFilter }; Apply-AppFilter }
@@ -3525,6 +3580,391 @@ $ui.BtnSettings.Add_Click({
         $mi = New-Object Windows.Controls.MenuItem; $mi.Header = $i.H; $mi.Tag = $i.A
         $mi.Add_Click({ param($s,$e) & $s.Tag }); [void]$cm.Items.Add($mi) }
     $cm.PlacementTarget = $ui.BtnSettings; $cm.IsOpen = $true })
+
+# ================= v9: PC Cleaner (SystemCare-style Care page) =================
+$Script:CleanItems = New-Object Collections.ArrayList
+$Script:CleanRows  = @()
+$Script:CleanState = 'idle'
+$Script:CleanCancel = $false
+$Script:CleanArcLen = 69.74    # circumference of the ring in stroke-thickness units (232px ring, 10px stroke)
+function Add-CleanItem { param($Id,$Name,$Desc,[scriptblock]$Scan,[scriptblock]$Fix,[bool]$Default=$true)
+    [void]$Script:CleanItems.Add([pscustomobject]@{Id=$Id;Name=$Name;Desc=$Desc;Scan=$Scan;Fix=$Fix;Default=$Default;Result=$null}) }
+function New-CleanResult { param([int]$Count=0,[double]$Bytes=0,[string]$Text='',$Data=$null)
+    [pscustomobject]@{Count=$Count;Bytes=$Bytes;Text=$Text;Data=$Data} }
+function Format-CleanSize { param([double]$b)
+    if ($b -ge 1GB) { return ('{0:N2} GB' -f ($b/1GB)) } elseif ($b -ge 1MB) { return ('{0:N1} MB' -f ($b/1MB)) } elseif ($b -ge 1KB) { return ('{0:N0} KB' -f ($b/1KB)) } else { return ('{0} B' -f [int]$b) } }
+function Pump-UI { [Windows.Forms.Application]::DoEvents() }
+function Get-CleanFiles { param([string]$Path,[int]$MinAgeHours=0,[string]$Filter='*')
+    $cut = (Get-Date).AddHours(-$MinAgeHours)
+    @(Get-ChildItem -Path $Path -Recurse -Force -File -Filter $Filter -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cut }) }
+function Test-DriveOnline { param([string]$FullPath)
+    try { $q = Split-Path -Qualifier $FullPath -ErrorAction Stop; return (Test-Path -LiteralPath ($q + '\')) } catch { return $false } }
+function Convert-ToExePath { param([string]$Cmd)
+    if (-not $Cmd) { return '' }
+    $c = [Environment]::ExpandEnvironmentVariables($Cmd.Trim())
+    if ($c.StartsWith('"')) { $e = $c.IndexOf('"',1); if ($e -gt 1) { return $c.Substring(1,$e-1) } }
+    $m = [regex]::Match($c,'^(.*?\.(exe|com|bat|cmd|msc|cpl))(\s|$)','IgnoreCase'); if ($m.Success) { return $m.Groups[1].Value }
+    return $c.Split(' ')[0] }
+function Get-JunkTargets {
+    $l = $env:LOCALAPPDATA
+    @(
+      @{N='User temp files';              P=$env:TEMP; Age=24},
+      @{N='Windows temp files';           P="$env:WINDIR\Temp"; Age=24},
+      @{N='Windows Update download cache';P="$env:WINDIR\SoftwareDistribution\Download"; Age=0},
+      @{N='Delivery Optimization cache';  P="$env:WINDIR\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache"; Age=0},
+      @{N='Thumbnail cache';              P="$l\Microsoft\Windows\Explorer"; Age=0; F='thumbcache_*.db'},
+      @{N='Crash dumps';                  P="$l\CrashDumps"; Age=0},
+      @{N='Windows error reports';        P="$env:ProgramData\Microsoft\Windows\WER"; Age=0},
+      @{N='Minidumps';                    P="$env:WINDIR\Minidump"; Age=0},
+      @{N='Chrome cache';                 P="$l\Google\Chrome\User Data\Default\Cache"; Age=0},
+      @{N='Edge cache';                   P="$l\Microsoft\Edge\User Data\Default\Cache"; Age=0},
+      @{N='Firefox cache';                P="$l\Mozilla\Firefox\Profiles\*\cache2"; Age=0}
+    ) }
+function Get-RecycleBinSize { try { $sh = New-Object -ComObject Shell.Application; $b = 0; $n = 0
+    foreach ($i in @($sh.NameSpace(10).Items())) { $b += [double]$i.Size; $n++ }; return @{Bytes=$b;Count=$n} } catch { return @{Bytes=0;Count=0} } }
+
+# ---- 1. Startup Optimization (current user only; disables via the same switch Task Manager uses) ----
+function Get-StartupEntries {
+    $keep = 'SecurityHealth|Defender|Windows|OneDrive|Realtek|NVIDIA|Nvidia|Intel|AMD|Synaptics|Touchpad|Bluetooth|Audio|Logitech|Elan|Dolby|Waves'
+    $out = New-Object Collections.ArrayList
+    $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    if (Test-Path $run) { $p = Get-ItemProperty $run
+        foreach ($n in ($p.PSObject.Properties | Where-Object { $_.Name -notin 'PSPath','PSParentPath','PSChildName','PSDrive','PSProvider' })) {
+            if ($n.Name -match $keep -or [string]$n.Value -like "$env:WINDIR*") { continue }
+            [void]$out.Add([pscustomobject]@{Kind='Run';Name=$n.Name;Cmd=[string]$n.Value}) } }
+    $sf = [Environment]::GetFolderPath('Startup')
+    if (Test-Path $sf) { foreach ($f in (Get-ChildItem $sf -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' })) {
+        if ($f.Name -match $keep) { continue }; [void]$out.Add([pscustomobject]@{Kind='StartupFolder';Name=$f.Name;Cmd=$f.FullName}) } }
+    # skip entries already disabled
+    $res = @()
+    foreach ($e in $out) {
+        $ap = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\' + $e.Kind
+        $dis = $false
+        try { $v = (Get-ItemProperty -Path $ap -Name $e.Name -ErrorAction Stop).($e.Name); if ($v -and ($v[0] -band 1)) { $dis = $true } } catch {}
+        if (-not $dis) { $res += $e } }
+    return $res }
+Add-CleanItem 'startup' 'Startup Optimization' 'Lists per-user startup programs (Run key and Startup folder) and disables them the same way Task Manager does. Reversible from Task Manager > Startup. System, security and driver entries are left alone.' {
+    $e = @(Get-StartupEntries)
+    New-CleanResult $e.Count 0 ("{0} startup item(s) can be disabled" -f $e.Count) $e
+} {
+    param($r)
+    foreach ($e in @($r.Data)) {
+        $ap = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\' + $e.Kind
+        Set-RegTracked 'clean.startup' $ap $e.Name ([byte[]](3,0,0,0,0,0,0,0,0,0,0,0)) 'Binary'
+        Write-Log "Startup item disabled: $($e.Name)" }
+}
+
+# ---- 2. Privacy Sweep ----
+$Script:PrivacyKeys = @(
+    @{K='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU'; N='Run dialog history'},
+    @{K='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths'; N='Explorer typed paths'},
+    @{K='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\WordWheelQuery'; N='Explorer search history'} )
+function Get-PrivacyFiles {
+    $r = "$env:APPDATA\Microsoft\Windows\Recent"
+    $a = @(); foreach ($p in @($r, "$r\AutomaticDestinations", "$r\CustomDestinations")) { if (Test-Path $p) { $a += @(Get-ChildItem -Path $p -Force -File -ErrorAction SilentlyContinue) } }
+    return $a }
+Add-CleanItem 'privacy' 'Privacy Sweep' 'Clears recent-file lists, jump lists, Run dialog history, Explorer typed paths and Explorer search history. Browser cookies and passwords are never touched.' {
+    $f = @(Get-PrivacyFiles); $v = 0
+    foreach ($k in $Script:PrivacyKeys) { if (Test-Path $k.K) { $v += @((Get-Item $k.K).GetValueNames() | Where-Object { $_ -and $_ -ne 'MRUList' }).Count } }
+    $b = 0; foreach ($x in $f) { $b += $x.Length }
+    New-CleanResult ($f.Count + $v) $b ("{0} traces ({1} files, {2} history entries)" -f ($f.Count+$v),$f.Count,$v) $null
+} {
+    param($r)
+    $n = 0; foreach ($x in @(Get-PrivacyFiles)) { Remove-Item -LiteralPath $x.FullName -Force -ErrorAction SilentlyContinue; $n++ }
+    foreach ($k in $Script:PrivacyKeys) { if (Test-Path $k.K) { $it = Get-Item $k.K
+        foreach ($name in @($it.GetValueNames())) { if ($name) { Remove-ItemProperty -Path $k.K -Name $name -Force -ErrorAction SilentlyContinue } } } }
+    Write-Log "Privacy sweep: removed $n recent/jump-list files and cleared history keys." 'OK'
+}
+
+# ---- 3. Junk File Clean ----
+Add-CleanItem 'junk' 'Junk File Clean' 'Deletes temp files older than a day, Windows Update download cache, Delivery Optimization cache, thumbnail cache, crash dumps, error reports, Chrome/Edge/Firefox cache (not cookies or passwords) and empties the Recycle Bin.' {
+    $b = 0; $n = 0; $parts = @()
+    foreach ($t in (Get-JunkTargets)) { Pump-UI
+        $flt = if ($t.F) { $t.F } else { '*' }
+        $f = @(Get-CleanFiles $t.P $t.Age $flt); $sz = 0; foreach ($x in $f) { $sz += $x.Length }
+        $b += $sz; $n += $f.Count; if ($f.Count) { $parts += ("{0}: {1}" -f $t.N,(Format-CleanSize $sz)) } }
+    $rb = Get-RecycleBinSize; $b += $rb.Bytes; $n += $rb.Count; if ($rb.Count) { $parts += ("Recycle Bin: {0}" -f (Format-CleanSize $rb.Bytes)) }
+    $parts | ForEach-Object { Write-Log "  junk - $_" }
+    New-CleanResult $n $b ("{0} in {1} file(s)" -f (Format-CleanSize $b),$n) $null
+} {
+    param($r)
+    $freed = 0; $del = 0
+    foreach ($t in (Get-JunkTargets)) { Pump-UI
+        $flt = if ($t.F) { $t.F } else { '*' }
+        foreach ($x in @(Get-CleanFiles $t.P $t.Age $flt)) { try { $len = $x.Length; Remove-Item -LiteralPath $x.FullName -Force -ErrorAction Stop; $freed += $len; $del++ } catch {} }
+        if (-not $t.F) { try { Get-ChildItem -Path $t.P -Directory -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object FullName -Descending |
+            Where-Object { -not (Get-ChildItem -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue) } | Remove-Item -Force -ErrorAction SilentlyContinue } catch {} } }
+    try { Clear-RecycleBin -Force -ErrorAction SilentlyContinue } catch {}
+    Write-Log ("Junk clean: removed {0} file(s), freed {1}." -f $del,(Format-CleanSize $freed)) 'OK'
+}
+
+# ---- 4. Shortcut Fix ----
+function Get-BrokenShortcuts {
+    $dirs = @([Environment]::GetFolderPath('Desktop'),[Environment]::GetFolderPath('CommonDesktopDirectory'),[Environment]::GetFolderPath('Programs'),[Environment]::GetFolderPath('CommonPrograms'),"$env:APPDATA\Microsoft\Internet Explorer\Quick Launch")
+    $sh = New-Object -ComObject WScript.Shell; $bad = @()
+    foreach ($d in $dirs) { if (-not $d -or -not (Test-Path $d)) { continue }
+        foreach ($f in @(Get-ChildItem -Path $d -Recurse -Force -File -Filter *.lnk -ErrorAction SilentlyContinue)) {
+            try { $t = $sh.CreateShortcut($f.FullName).TargetPath } catch { continue }
+            if (-not $t -or $t -match '^\\\\' -or $t -match '%') { continue }
+            if (-not (Test-DriveOnline $t)) { continue }      # unplugged drive: never touch
+            if (-not (Test-Path -LiteralPath $t)) { $bad += $f } } }
+    return $bad }
+Add-CleanItem 'shortcuts' 'Shortcut Fix' 'Finds shortcuts on the Desktop, Start Menu and Quick Launch whose target no longer exists. Broken shortcuts are moved to a backup folder, not deleted. Shortcuts to drives that are currently unplugged are ignored.' {
+    $b = @(Get-BrokenShortcuts); New-CleanResult $b.Count 0 ("{0} broken shortcut(s)" -f $b.Count) $b
+} {
+    param($r)
+    $dest = Join-Path $Script:Root ('shortcut-backup\' + (Get-Date -f 'yyyyMMdd_HHmmss')); New-Item -ItemType Directory -Path $dest -Force | Out-Null
+    $i = 0; foreach ($f in @($r.Data)) { $i++; try { Move-Item -LiteralPath $f.FullName -Destination (Join-Path $dest ("{0:D3}_{1}" -f $i,$f.Name)) -Force -ErrorAction Stop } catch { Write-Log "Could not move $($f.Name): $($_.Exception.Message)" 'WARN' } }
+    Write-Log "Moved $i broken shortcut(s) to $dest" 'OK'
+}
+
+# ---- 5. Registry Clean (backs up every key before removal) ----
+function Get-RegistryOrphans {
+    $o = New-Object Collections.ArrayList
+    foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall') {
+        if (-not (Test-Path $root)) { continue }
+        foreach ($k in @(Get-ChildItem $root -ErrorAction SilentlyContinue)) { Pump-UI
+            $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue; if (-not $p) { continue }
+            if (-not $p.DisplayName -or -not $p.UninstallString) { continue }
+            if ($p.SystemComponent -eq 1 -or $p.ParentKeyName -or $p.WindowsInstaller -eq 1) { continue }
+            if ($p.UninstallString -match 'msiexec') { continue }
+            $exe = Convert-ToExePath $p.UninstallString
+            if (-not $exe -or -not (Test-DriveOnline $exe)) { continue }
+            $loc = [string]$p.InstallLocation
+            if (-not (Test-Path -LiteralPath $exe) -and (-not $loc -or -not (Test-Path -LiteralPath $loc))) { [void]$o.Add([pscustomobject]@{Type='Key';Key=$k.Name;Label="Uninstall entry: $($p.DisplayName)"}) } } }
+    $ap = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths'
+    if (Test-Path $ap) { foreach ($k in @(Get-ChildItem $ap -ErrorAction SilentlyContinue)) {
+        $d = [string](Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue).'(default)'
+        if (-not $d) { continue }; $exe = Convert-ToExePath $d
+        if ($exe -and (Test-DriveOnline $exe) -and -not (Test-Path -LiteralPath $exe)) { [void]$o.Add([pscustomobject]@{Type='Key';Key=$k.Name;Label="App Paths: $($k.PSChildName)"}) } } }
+    $mui = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache'
+    if (Test-Path $mui) { foreach ($n in @((Get-Item $mui).GetValueNames())) {
+        if ($n -notmatch '^[A-Za-z]:\\') { continue }; $path = ($n -replace '\.(FriendlyAppName|ApplicationCompany)$','')
+        if ((Test-DriveOnline $path) -and -not (Test-Path -LiteralPath $path)) { [void]$o.Add([pscustomobject]@{Type='Value';Key='HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache';Name=$n;Label="MUI cache: $path"}) } } }
+    return @($o) }
+Add-CleanItem 'registry' 'Registry Clean' 'Finds uninstall entries, App Paths and MUI-cache values that point to programs which no longer exist. Every key is exported to a .reg backup in ProgramData\SysPrepX\registry-backups before it is removed (double-click a .reg file to restore).' {
+    $o = @(Get-RegistryOrphans); New-CleanResult $o.Count 0 ("{0} invalid registry entr(ies)" -f $o.Count) $o
+} {
+    param($r)
+    $bk = Join-Path $Script:Root ('registry-backups\' + (Get-Date -f 'yyyyMMdd_HHmmss')); New-Item -ItemType Directory -Path $bk -Force | Out-Null
+    $i = 0; $muiDone = $false; $removed = 0
+    foreach ($e in @($r.Data)) { $i++; Pump-UI
+        if ($e.Type -eq 'Key') {
+            & reg.exe export $e.Key (Join-Path $bk ("{0:D4}.reg" -f $i)) /y 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Log "Backup failed, skipped: $($e.Label)" 'WARN'; continue }
+            Remove-Item -LiteralPath ("Registry::" + $e.Key) -Recurse -Force -ErrorAction SilentlyContinue; $removed++
+        } else {
+            if (-not $muiDone) { & reg.exe export $e.Key (Join-Path $bk 'muicache.reg') /y 2>&1 | Out-Null; $muiDone = ($LASTEXITCODE -eq 0) }
+            if ($muiDone) { Remove-ItemProperty -Path ("Registry::" + $e.Key) -Name $e.Name -Force -ErrorAction SilentlyContinue; $removed++ } } }
+    Write-Log "Registry clean: removed $removed entr(ies). Backups: $bk" 'OK'
+}
+
+# ---- 6. Spyware Removal (Microsoft Defender engine) ----
+Add-CleanItem 'spyware' 'Spyware Removal' 'Uses the Microsoft Defender engine already in Windows: updates signatures, runs a Quick Scan and removes what it finds. (SysPrepX has no malware database of its own.) Needs Defender to be the active antivirus.' {
+    if (-not (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue)) { return (New-CleanResult 0 0 'Defender not available' $null) }
+    try { $s = Get-MpComputerStatus -ErrorAction Stop } catch { return (New-CleanResult 0 0 'Defender is not the active antivirus' $null) }
+    $th = @(Get-MpThreat -ErrorAction SilentlyContinue | Where-Object { $_.IsActive })
+    $age = [int]$s.AntivirusSignatureAge; $c = $th.Count + $(if ($age -gt 3) { 1 } else { 0 })
+    New-CleanResult $c 0 ("{0} active threat(s); signatures {1} day(s) old" -f $th.Count,$age) $null
+} {
+    param($r)
+    try { Update-MpSignature -ErrorAction Stop; Write-Log 'Defender signatures updated.' } catch { Write-Log "Signature update skipped: $($_.Exception.Message)" 'WARN' }
+    $job = Start-Job { Start-MpScan -ScanType QuickScan }
+    while ($job.State -eq 'Running') { Pump-UI; Start-Sleep -Milliseconds 200 }
+    Receive-Job $job -ErrorAction SilentlyContinue | Out-Null; Remove-Job $job -Force
+    if (Get-Command Remove-MpThreat -ErrorAction SilentlyContinue) { try { Remove-MpThreat -ErrorAction SilentlyContinue } catch {} }
+    $left = @(Get-MpThreat -ErrorAction SilentlyContinue | Where-Object { $_.IsActive }).Count
+    Write-Log "Defender quick scan finished. Active threats remaining: $left" $(if ($left) { 'WARN' } else { 'OK' })
+}
+
+# ---- 7. Internet Boost ----
+function Get-TcpGlobal { $t = @{}; foreach ($l in @(& netsh.exe int tcp show global 2>$null)) { if ($l -match '^\s*(.+?)\s*:\s*(.+?)\s*$') { $t[$Matches[1]] = $Matches[2] } }; return $t }
+Add-CleanItem 'internet' 'Internet Boost' 'Flushes the DNS and ARP caches and sets TCP receive auto-tuning to normal and receive-side scaling to enabled (Windows defaults for best throughput). Does not reset Winsock, so you will not lose your connection.' {
+    $t = Get-TcpGlobal; $issues = 0; $parts = @()
+    $at = [string]$t['Receive Window Auto-Tuning Level']; if ($at -and $at -ne 'normal') { $issues++; $parts += "auto-tuning $at" }
+    $rss = [string]$t['Receive-Side Scaling State']; if ($rss -and $rss -ne 'enabled') { $issues++; $parts += "RSS $rss" }
+    $dns = 0; try { $dns = @(Get-DnsClientCache -ErrorAction Stop).Count } catch {}
+    if ($dns -gt 0) { $issues++; $parts += "$dns cached DNS entries" }
+    New-CleanResult $issues 0 $(if ($parts) { $parts -join ', ' } else { 'Network settings are fine' }) $null
+} {
+    param($r)
+    Invoke-Proc 'ipconfig.exe' '/flushdns' | Out-Null
+    Invoke-Proc 'netsh.exe' 'int tcp set global autotuninglevel=normal' | Out-Null
+    Invoke-Proc 'netsh.exe' 'int tcp set global rss=enabled' | Out-Null
+    Invoke-Proc 'netsh.exe' 'interface ip delete arpcache' | Out-Null
+    Write-Log 'Internet boost applied.' 'OK'
+}
+
+# ---- 8. System Optimization (all values are undoable) ----
+$Script:SysOpt = @(
+    @{P='HKCU:\Control Panel\Desktop'; N='MenuShowDelay'; V='120'; T='String'; L='Menu show delay'},
+    @{P='HKCU:\Control Panel\Desktop'; N='WaitToKillAppTimeout'; V='5000'; T='String'; L='App close timeout'},
+    @{P='HKCU:\Control Panel\Desktop'; N='HungAppTimeout'; V='3000'; T='String'; L='Hung app timeout'},
+    @{P='HKLM:\SYSTEM\CurrentControlSet\Control'; N='WaitToKillServiceTimeout'; V='5000'; T='String'; L='Service stop timeout'},
+    @{P='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize'; N='StartupDelayInMSec'; V=0; T='DWord'; L='Startup app delay'} )
+function Get-SysOptPending { @($Script:SysOpt | Where-Object { -not (Test-RegVal $_.P $_.N $_.V) }) }
+Add-CleanItem 'sysopt' 'System Optimization' 'Shortens menu delay and app/service shutdown timeouts and removes the startup-app delay. Every value is recorded so it can be put back with "Undo optimizations" below.' {
+    $p = @(Get-SysOptPending); New-CleanResult $p.Count 0 ("{0} setting(s) can be tuned" -f $p.Count) $null
+} {
+    param($r)
+    foreach ($s in @(Get-SysOptPending)) { Set-RegTracked 'clean.sysopt' $s.P $s.N $s.V $s.T; Write-Log "Set $($s.L)" }
+}
+
+# ---- 9. Registry Backup (replaces "Registry Defrag": Windows has no safe built-in hive defragmenter) ----
+Add-CleanItem 'regbackup' 'Registry Backup' 'Saves compacted copies of HKCU, HKLM\SOFTWARE and HKLM\SYSTEM (reg save) into ProgramData\SysPrepX\registry-backups. Windows has no safe built-in registry defragmenter, so this safety copy is offered instead. Uses a few hundred MB.' {
+    $d = Join-Path $Script:Root 'registry-backups'; $last = $null
+    if (Test-Path $d) { $last = Get-ChildItem $d -Directory -Filter 'hives-*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
+    $old = (-not $last) -or ($last.LastWriteTime -lt (Get-Date).AddDays(-7))
+    New-CleanResult $(if ($old) { 1 } else { 0 }) 0 $(if ($last) { "Last hive backup: " + $last.LastWriteTime.ToString('yyyy-MM-dd') } else { 'No hive backup yet' }) $null
+} {
+    param($r)
+    $d = Join-Path $Script:Root ('registry-backups\hives-' + (Get-Date -f 'yyyyMMdd_HHmmss')); New-Item -ItemType Directory -Path $d -Force | Out-Null
+    foreach ($h in @(@('HKCU','hkcu.hiv'),@('HKLM\SOFTWARE','software.hiv'),@('HKLM\SYSTEM','system.hiv'))) { Pump-UI
+        & reg.exe save $h[0] (Join-Path $d $h[1]) /y 2>&1 | ForEach-Object { if ($_) { Write-Log "$_" } } }
+    Write-Log "Registry hives saved to $d" 'OK'
+} $false
+
+# ---- 10. Security Reinforce ----
+$Script:SecChecks = @(
+    @{N='Windows Firewall off on a profile'; T={ @(Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object { [string]$_.Enabled -ne 'True' }).Count -gt 0 }; F={ Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True }},
+    @{N='Defender real-time protection off'; T={ try { (Get-MpComputerStatus -ErrorAction Stop) | Out-Null; [bool](Get-MpPreference -ErrorAction Stop).DisableRealtimeMonitoring } catch { $false } }; F={ Set-MpPreference -DisableRealtimeMonitoring $false }},
+    @{N='UAC disabled'; T={ -not (Test-RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'EnableLUA' 1) }; F={ Set-RegTracked 'clean.secure' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'EnableLUA' 1 }},
+    @{N='AutoRun not blocked'; T={ -not (Test-RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoDriveTypeAutoRun' 255) }; F={ Set-RegTracked 'clean.secure' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoDriveTypeAutoRun' 255 }},
+    @{N='SMBv1 server enabled'; T={ try { [bool](Get-SmbServerConfiguration -ErrorAction Stop).EnableSMB1Protocol } catch { $false } }; F={ Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force }},
+    @{N='Remote Assistance allowed'; T={ Test-RegVal 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' 'fAllowToGetHelp' 1 }; F={ Set-RegTracked 'clean.secure' 'HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance' 'fAllowToGetHelp' 0 }} )
+function Get-SecProblems { $p = @(); foreach ($c in $Script:SecChecks) { try { if (& $c.T) { $p += $c } } catch {} }; return $p }
+Add-CleanItem 'secure' 'Security Reinforce' 'Checks and fixes: Windows Firewall on, Defender real-time protection on, UAC on, AutoRun blocked, SMBv1 off, Remote Assistance off. Registry changes are undoable.' {
+    $p = @(Get-SecProblems); New-CleanResult $p.Count 0 $(if ($p.Count) { ($p | ForEach-Object { $_.N }) -join '; ' } else { 'All checks passed' }) $null
+} {
+    param($r)
+    foreach ($c in @(Get-SecProblems)) { try { & $c.F; Write-Log "Fixed: $($c.N)" } catch { Write-Log "Could not fix '$($c.N)': $($_.Exception.Message)" 'WARN' } }
+} $false
+
+# ---- 11. Vulnerability Fix (Windows Update) ----
+Add-CleanItem 'vuln' 'Vulnerability Fix' 'Searches Windows Update for missing security and software updates and installs them. A restart may be needed afterwards.' {
+    $job = Start-Job { $s = New-Object -ComObject Microsoft.Update.Session
+        $r = $s.CreateUpdateSearcher().Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+        @($r.Updates | ForEach-Object { [pscustomobject]@{T=$_.Title;S=[string]$_.MsrcSeverity} }) }
+    while ($job.State -eq 'Running') { Pump-UI; Start-Sleep -Milliseconds 200 }
+    $u = @(Receive-Job $job -ErrorAction SilentlyContinue); Remove-Job $job -Force
+    $crit = @($u | Where-Object { $_.S -match 'Critical|Important' }).Count
+    New-CleanResult $u.Count 0 ("{0} update(s) pending ({1} critical/important)" -f $u.Count,$crit) $u
+} {
+    param($r)
+    $job = Start-Job { $s = New-Object -ComObject Microsoft.Update.Session; $se = $s.CreateUpdateSearcher()
+        $x = $se.Search("IsInstalled=0 and IsHidden=0 and Type='Software'"); if ($x.Updates.Count -eq 0) { return 'Nothing to install.' }
+        $c = New-Object -ComObject Microsoft.Update.UpdateColl; foreach ($up in $x.Updates) { if (-not $up.EulaAccepted) { $up.AcceptEula() }; [void]$c.Add($up) }
+        $d = $s.CreateUpdateDownloader(); $d.Updates = $c; [void]$d.Download()
+        $i = $s.CreateUpdateInstaller(); $i.Updates = $c; $res = $i.Install()
+        "Installed {0} update(s); result code {1}; restart required: {2}" -f $c.Count,$res.ResultCode,$res.RebootRequired }
+    while ($job.State -eq 'Running') { Pump-UI; Start-Sleep -Milliseconds 300 }
+    Receive-Job $job -ErrorAction SilentlyContinue | ForEach-Object { Write-Log "$_" 'OK' }; Remove-Job $job -Force
+} $false
+
+# ---- 12. Disk Optimization ----
+function Get-VolumePlan {
+    $plan = @()
+    foreach ($v in @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveType -eq 'Fixed' -and $_.DriveLetter -and $_.FileSystem -in 'NTFS','ReFS' })) {
+        $mt = 'Unknown'
+        try { $dn = (Get-Partition -DriveLetter $v.DriveLetter -ErrorAction Stop).DiskNumber; $mt = [string](Get-PhysicalDisk -ErrorAction Stop | Where-Object { [string]$_.DeviceId -eq [string]$dn } | Select-Object -First 1).MediaType } catch {}
+        $plan += [pscustomobject]@{Letter=[string]$v.DriveLetter;Media=$mt} }
+    return $plan }
+Add-CleanItem 'disk' 'Disk Optimization' 'SSDs get a TRIM pass; hard drives get a defragmentation. Drives whose type cannot be detected are skipped. Defragmenting a large HDD can take a while.' {
+    $p = @(Get-VolumePlan)
+    New-CleanResult $p.Count 0 $(if ($p.Count) { ($p | ForEach-Object { "{0}: {1}" -f $_.Letter,$(if ($_.Media -eq 'SSD') {'SSD - TRIM'} elseif ($_.Media -eq 'HDD') {'HDD - defrag'} else {'skipped'}) }) -join ', ' } else { 'No fixed volumes found' }) $p
+} {
+    param($r)
+    foreach ($v in @($r.Data)) {
+        if ($v.Media -notin 'SSD','HDD') { Write-Log "Skipped $($v.Letter): (unknown drive type)" 'WARN'; continue }
+        Write-Log "Optimizing $($v.Letter): ($($v.Media))"
+        $job = Start-Job -ArgumentList $v.Letter,$v.Media { param($d,$m) if ($m -eq 'SSD') { Optimize-Volume -DriveLetter $d -ReTrim } else { Optimize-Volume -DriveLetter $d -Defrag } }
+        while ($job.State -eq 'Running') { Pump-UI; Start-Sleep -Milliseconds 300 }
+        Receive-Job $job -ErrorAction SilentlyContinue | Out-Null; Remove-Job $job -Force }
+} $false
+
+# ---- UI wiring ----
+$brDim  = [Windows.Media.BrushConverter]::new().ConvertFromString('#FF7C879C')
+$brWarn = [Windows.Media.BrushConverter]::new().ConvertFromString('#FFFBBF24')
+$brGood = [Windows.Media.BrushConverter]::new().ConvertFromString('#FF34D399')
+foreach ($it in $Script:CleanItems) {
+    $sp = New-Object Windows.Controls.StackPanel; $sp.Margin = '0,0,12,14'
+    $cb = New-Object Windows.Controls.CheckBox; $cb.Content = $it.Name; $cb.IsChecked = $it.Default; $cb.ToolTip = $it.Desc
+    $cb.Style = $Script:Win.FindResource('CleanCheck')
+    $st = New-Object Windows.Controls.TextBlock; $st.FontSize = 10.5; $st.TextWrapping = 'Wrap'; $st.Margin = '26,3,0,0'; $st.Foreground = $brDim; $st.ToolTip = $it.Desc
+    $cb.Add_Click({ Reset-CleanState })
+    [void]$sp.Children.Add($cb); [void]$sp.Children.Add($st); [void]$Script:ui.CleanGrid.Children.Add($sp)
+    $Script:CleanRows += [pscustomobject]@{Item=$it;Check=$cb;Status=$st} }
+
+function Set-CleanRing { param([double]$Pct,[string]$Label)
+    $dc = New-Object Windows.Media.DoubleCollection
+    $dc.Add([math]::Max(0.01,($Pct/100)*$Script:CleanArcLen)); $dc.Add(1000)
+    $Script:ui.CleanArc.StrokeDashArray = $dc
+    if ($Label) { $Script:ui.BtnCleanScan.Content = $Label } }
+function Reset-CleanState {
+    if ($Script:CleanState -ne 'scanned') { return }
+    $Script:CleanState = 'idle'; Set-CleanRing 100 'SCAN'
+    foreach ($r in $Script:CleanRows) { $r.Status.Text = ''; $r.Item.Result = $null }
+    $Script:ui.CleanStatus.Text = 'Selection changed. Press SCAN to check again.'; $Script:ui.CleanSummary.Text = '' }
+function Set-CleanBusy { param([bool]$Busy)
+    $Script:ui.BtnCleanScan.IsEnabled = -not $Busy; $Script:ui.BtnCleanCancel.Visibility = $(if ($Busy) { 'Visible' } else { 'Collapsed' })
+    $Script:ui.CleanAll.IsEnabled = -not $Busy; foreach ($r in $Script:CleanRows) { $r.Check.IsEnabled = -not $Busy } }
+
+function Invoke-CleanScan { param($Rows)
+    $Script:CleanState = 'scanning'; $Script:CleanCancel = $false; Set-CleanBusy $true
+    $n = @($Rows).Count; $i = 0; $bytes = 0.0; $issues = 0
+    foreach ($r in $Rows) { $r.Status.Text = ''; $r.Item.Result = $null }
+    foreach ($r in $Rows) {
+        if ($Script:CleanCancel) { break }
+        $pct = [int](100 * $i / $n); Set-CleanRing $pct "$pct%"; $Script:ui.CleanStatus.Text = "Checking: $($r.Item.Name)"; $r.Status.Text = 'scanning...'; Pump-UI
+        try { $res = @(& $r.Item.Scan) | Select-Object -Last 1; if (-not $res -or $null -eq $res.Count) { throw 'scan returned no result' } }
+        catch { $res = New-CleanResult 0 0 ("scan failed: " + $_.Exception.Message) $null; Write-Log "$($r.Item.Name) scan failed: $($_.Exception.Message)" 'WARN' }
+        $r.Item.Result = $res; $r.Status.Text = $res.Text
+        $r.Status.Foreground = $(if ($res.Count -gt 0) { $brWarn } else { $brGood })
+        if ($res.Count -eq 0 -and $res.Text -notmatch 'fail|not available|not the active') { $r.Status.Text = 'Nothing to fix' }
+        Write-Log ("Scan - {0}: {1}" -f $r.Item.Name,$res.Text)
+        $bytes += $res.Bytes; $issues += $res.Count; $i++ }
+    Set-CleanBusy $false
+    if ($Script:CleanCancel) { $Script:CleanState = 'idle'; Set-CleanRing 100 'SCAN'; $Script:ui.CleanStatus.Text = 'Scan cancelled.'; return }
+    if ($issues -gt 0) {
+        $Script:CleanState = 'scanned'; Set-CleanRing 100 'CLEAN'
+        $Script:ui.CleanStatus.Text = 'Scan finished. Review the results, then press CLEAN to fix the ticked items.'
+        $Script:ui.CleanSummary.Text = ("{0} issue(s) found" -f $issues) + $(if ($bytes -gt 0) { ", about {0} can be freed" -f (Format-CleanSize $bytes) } else { '' })
+    } else {
+        $Script:CleanState = 'idle'; Set-CleanRing 100 'SCAN'
+        $Script:ui.CleanStatus.Text = 'Your PC looks clean. Nothing to fix.'; $Script:ui.CleanSummary.Text = '' } }
+
+function Invoke-CleanFix { param($Rows)
+    $Script:CleanState = 'cleaning'; $Script:CleanCancel = $false; Set-CleanBusy $true
+    $n = @($Rows).Count; $i = 0; $done = 0
+    foreach ($r in $Rows) {
+        if ($Script:CleanCancel) { Write-Log 'PC Cleaner cancelled by user.' 'WARN'; break }
+        $pct = [int](100 * $i / $n); Set-CleanRing $pct "$pct%"; $Script:ui.CleanStatus.Text = "Fixing: $($r.Item.Name)"; $r.Status.Text = 'working...'; Pump-UI
+        try { & $r.Item.Fix $r.Item.Result; $r.Status.Text = 'Done'; $r.Status.Foreground = $brGood; $done++ }
+        catch { $r.Status.Text = 'Failed - see log'; $r.Status.Foreground = $brWarn; Write-Log "$($r.Item.Name) failed: $($_.Exception.Message)" 'ERROR' }
+        $i++ }
+    Set-CleanBusy $false; $Script:CleanState = 'idle'; Set-CleanRing 100 'SCAN'
+    foreach ($r in $Rows) { $r.Item.Result = $null }
+    $Script:ui.CleanStatus.Text = "Finished: $done of $n item(s) fixed. Scan again to confirm."; $Script:ui.CleanSummary.Text = '' }
+
+function Complete-CleanRun { Set-CleanBusy $false; if ($Script:CleanState -in 'scanning','cleaning') { $Script:CleanState = 'idle'; Set-CleanRing 100 'SCAN' } }
+function Start-CleanScan {
+    $sel = @($Script:CleanRows | Where-Object { $_.Check.IsChecked })
+    if (-not $sel.Count) { $null = Show-Dialog -Title 'PC Cleaner' -Message 'Tick at least one item first.' -Buttons OK; return }
+    $Script:CleanSel = $sel
+    Invoke-Gated -Title 'PC Cleaner - scan' -Summary ("Analyse: " + (($sel | ForEach-Object { $_.Item.Name }) -join ', ') + "`nThe scan only reads - nothing is changed.") -NoRestorePoint -Work { try { Invoke-CleanScan $Script:CleanSel } finally { Complete-CleanRun } } }
+function Start-CleanFix {
+    $todo = @($Script:CleanRows | Where-Object { $_.Check.IsChecked -and $_.Item.Result -and $_.Item.Result.Count -gt 0 })
+    if (-not $todo.Count) { $null = Show-Dialog -Title 'PC Cleaner' -Message 'Nothing ticked has anything to fix.' -Buttons OK; return }
+    $Script:CleanSel = $todo
+    Invoke-Gated -Title 'PC Cleaner - clean' -Summary ("Fix: " + (($todo | ForEach-Object { $_.Item.Name }) -join ', ') + "`nJunk and privacy traces are deleted permanently. Registry keys and shortcuts are backed up first.") -Destructive -Work { try { Invoke-CleanFix $Script:CleanSel } finally { Complete-CleanRun } } }
+
+$Script:ui.BtnCleanScan.Add_Click({ if ($Script:CleanState -eq 'idle') { Start-CleanScan } elseif ($Script:CleanState -eq 'scanned') { Start-CleanFix } })
+$Script:ui.BtnCleanCancel.Add_Click({ $Script:CleanCancel = $true; $Script:ui.CleanStatus.Text = 'Cancelling after the current step...' })
+$Script:ui.CleanAll.Add_Click({ foreach ($r in $Script:CleanRows) { $r.Check.IsChecked = [bool]$Script:ui.CleanAll.IsChecked }; Reset-CleanState })
+$Script:ui.BtnCleanUndo.Add_Click({
+    Invoke-Gated -Title 'Undo PC Cleaner optimizations' -Summary 'Restores the registry values changed by System Optimization and Security Reinforce, and re-enables startup items SysPrepX disabled.' -Work { Invoke-Undo 'clean.sysopt'; Invoke-Undo 'clean.secure'; Invoke-Undo 'clean.startup' } })
+$Script:ui.BtnCleanFolder.Add_Click({ $d = Join-Path $Script:Root 'registry-backups'; if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }; Start-Process explorer.exe $d })
+Set-CleanRing 100 'SCAN'
 
 Switch-Tab 'NavInstall'; Update-Counts
 
