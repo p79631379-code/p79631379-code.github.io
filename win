@@ -6,7 +6,7 @@
 #>
 #requires -Version 5.1
 $ErrorActionPreference = 'Continue'
-$Script:Version = '4.0.1'
+$Script:Version = '4.1.0'
 $Script:Root    = Join-Path $env:ProgramData 'SysPrepX'
 $Script:LogDir  = Join-Path $Script:Root 'logs'
 $Script:UndoFile= Join-Path $Script:Root 'undo.json'
@@ -235,6 +235,141 @@ function Set-ServiceTracked {
     Set-Service -Name $Svc -StartupType $Mode -ErrorAction SilentlyContinue
     if ($Mode -eq 'Disabled') { Stop-Service -Name $Svc -Force -ErrorAction SilentlyContinue }
 }
+
+# ---- v8 helpers (ported WinUtil behaviours) ----
+function Test-RegVal { param([string]$Path,[string]$Name,$Value)
+    try { $v = (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name; return ([string]$v -eq [string]$Value) } catch { return $false } }
+function Remove-RegTracked {
+    param([string]$TweakId,[string]$Path,[string]$Name)
+    $existed=$false; $old=$null; $type='DWord'
+    try { $p = Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop; $existed=$true; $old=$p.$Name
+          $type = [string](Get-Item -Path $Path).GetValueKind($Name) } catch {}
+    if (-not $existed) { return }
+    if ($type -notin 'String','ExpandString','Binary','DWord','MultiString','QWord') { $type = 'DWord' }
+    Save-UndoEntry ([pscustomobject]@{ Id=$TweakId; Kind='Reg'; Path=$Path; Name=$Name; Type=$type; Existed=$true; Old=$old; Time=(Get-Date -f s) })
+    Remove-ItemProperty -Path $Path -Name $Name -Force -ErrorAction SilentlyContinue
+}
+function Invoke-WinUtilExplorerUpdate { param([string]$action = 'refresh')
+    if ($action -eq 'restart') { taskkill.exe /F /IM explorer.exe | Out-Null; Start-Process explorer.exe; return }
+    if (-not ([System.Management.Automation.PSTypeName]'SpxWin32').Type) {
+        Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class SpxWin32 { [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult); }'
+    }
+    $r = [IntPtr]::Zero; [void][SpxWin32]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [IntPtr]::Zero, 'ImmersiveColorSet', 2, 100, [ref]$r)
+}
+function Invoke-WinutilThemeChange { param($theme) }
+function Remove-AppxPkg { param([string]$Pkg)
+    Get-AppxPackage -AllUsers -Name $Pkg -ErrorAction SilentlyContinue | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
+    Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | ? DisplayName -eq $Pkg | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null
+    Write-Log "Removed AppX: $Pkg" 'OK' }
+function Restore-AppxPkg { param([string]$Pkg,[string]$StoreId)
+    $done = $false
+    Get-AppxPackage -AllUsers -Name $Pkg -ErrorAction SilentlyContinue | % { Add-AppxPackage -DisableDevelopmentMode -Register "$($_.InstallLocation)\AppXManifest.xml" -ErrorAction SilentlyContinue; $done = $true }
+    if (-not $done -and $StoreId) { Ensure-Winget; Invoke-Proc 'winget.exe' "install --id $StoreId --source msstore --silent --accept-source-agreements --accept-package-agreements" | Out-Null }
+    Write-Log "Restore requested: $Pkg" 'OK' }
+
+function Set-WinUtilStoreSearch {
+    param([switch]$Undo)
+
+    $storeData = "$env:LocalAppData\Packages\Microsoft.WindowsStore_8wekyb3d8bbwe\LocalState"
+    if (-not (Test-Path -LiteralPath $storeData)) { return }
+
+    $statePath = 'HKCU:\Software\WinUtil\StoreSearch'
+    $stateKey = if (Test-Path -LiteralPath $statePath) { Get-Item -LiteralPath $statePath -ErrorAction Stop }
+    $accessSection = [System.Security.AccessControl.AccessControlSections]::Access
+    $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+
+    $updateTarget = {
+        param($name)
+        # State can only refer to this Store folder or its immediate catalog files.
+        if ($name -ne '.' -and ($name -notlike 'store*.db' -or $name -match '[/\\:]')) {
+            throw "Invalid Store search ACL state name '$name'."
+        }
+        $path = if ($name -eq '.') { $storeData } else { Join-Path $storeData $name }
+        $saved = if ($null -ne $stateKey) { $stateKey.GetValue($name) }
+        $state = if ($saved) { $saved | ConvertFrom-Json -ErrorAction Stop }
+        if (-not (Test-Path -LiteralPath $path)) {
+            if ($Undo) { Remove-ItemProperty -LiteralPath $statePath -Name $name -ErrorAction Stop }
+            return
+        }
+        $created = (Get-Item -LiteralPath $path -ErrorAction Stop).CreationTimeUtc.Ticks
+        $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+        $current = $acl.GetSecurityDescriptorSddlForm($accessSection)
+
+        if ($state) {
+            if ($created -ne $state.Created) {
+                if ($Undo) {
+                    # The Store replaced the catalog; its old ACL must not be applied to a new file.
+                    Remove-ItemProperty -LiteralPath $statePath -Name $name -ErrorAction Stop
+                    return
+                }
+                throw "Store search target '$path' was replaced; undo its saved state before applying again."
+            }
+            # Windows may set SE_DACL_AUTO_INHERITED when persisting an otherwise
+            # identical ACL. Ignore that bookkeeping flag, but retain protection and ACEs.
+            $comparableCurrent = $current -replace '^D:(P?)AI', 'D:$1'
+            $comparableOriginal = $state.Original -replace '^D:(P?)AI', 'D:$1'
+            $comparableApplied = $state.Applied -replace '^D:(P?)AI', 'D:$1'
+            if ($comparableCurrent -ne $comparableOriginal -and $comparableCurrent -ne $comparableApplied) {
+                throw "Permissions on '$path' changed after the Store search tweak; leaving them intact."
+            }
+            $desired = if ($Undo) { $state.Original } else { $state.Applied }
+            if ($current -ne $desired) {
+                $acl.SetSecurityDescriptorSddlForm($desired, $accessSection)
+                Set-WinUtilStoreSearchAcl -Path $path -AclObject $acl
+            }
+            if ($Undo) { Remove-ItemProperty -LiteralPath $statePath -Name $name -ErrorAction Stop }
+            return
+        }
+
+        if ($Undo) { return }
+        $rights = if ($name -eq '.') { [System.Security.AccessControl.FileSystemRights]::WriteData } else { [System.Security.AccessControl.FileSystemRights]::FullControl }
+        $rules = $acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])
+        if ($rules | Where-Object {
+            $_.AccessControlType -eq 'Deny' -and $_.IdentityReference -eq $everyone -and
+            $_.PropagationFlags -notmatch 'InheritOnly' -and ($_.FileSystemRights -band $rights) -eq $rights
+        }) { return }
+
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($everyone, $rights, 'Deny'))
+        $state = [ordered]@{ Created = $created; Original = $current; Applied = $acl.GetSecurityDescriptorSddlForm($accessSection) }
+        if ($null -eq $stateKey) {
+            $stateKey = New-Item -Path $statePath -Force -ErrorAction Stop
+        }
+        # Persist both states before changing permissions, so a failed write can be retried or undone.
+        New-ItemProperty -LiteralPath $statePath -Name $name -Value ($state | ConvertTo-Json -Compress) -PropertyType String -ErrorAction Stop | Out-Null
+        Set-WinUtilStoreSearchAcl -Path $path -AclObject $acl
+    }
+    if ($Undo) {
+        if ($null -eq $stateKey) { return }
+        foreach ($name in @($stateKey.GetValueNames())) { . $updateTarget $name }
+    } else {
+        # Block catalog creation before taking the snapshot of existing catalog files.
+        . $updateTarget '.'
+        $catalogs = @(Get-ChildItem -LiteralPath $storeData -File -Force -ErrorAction Stop | Where-Object Name -like 'store*.db')
+        foreach ($catalog in $catalogs) { . $updateTarget $catalog.Name }
+    }
+}
+
+function Set-WinUtilStoreSearchAcl {
+    param([string]$Path, [System.Security.AccessControl.FileSystemSecurity]$AclObject)
+
+    # Persist only the modified access section; the provider can also rewrite SACL flags.
+    $item = if ($AclObject -is [System.Security.AccessControl.DirectorySecurity]) {
+        [System.IO.DirectoryInfo]::new($Path)
+    } else {
+        [System.IO.FileInfo]::new($Path)
+    }
+    try {
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            [System.IO.FileSystemAclExtensions]::SetAccessControl($item, $AclObject)
+        } else {
+            $item.SetAccessControl($AclObject)
+        }
+    } catch {
+        # Preserve saved restore data when the underlying .NET write fails.
+        throw
+    }
+}
+
 function Invoke-Undo {
     param([string]$TweakId)
     $all = @(Get-UndoStore); $mine = @($all | Where-Object Id -eq $TweakId); [array]::Reverse($mine)
@@ -478,12 +613,143 @@ Drivers|Razer Synapse|Razer.Synapse3|razer-synapse-3
 Drivers|Lenovo Vantage|9WZDNCRFJ4MV|
 Drivers|HP Support Assistant|9P6GD1NFXGC0|
 Drivers|Dell SupportAssist|Dell.SupportAssistOEM|
+Utilities|1Password|AgileBits.1Password|1password
+Utilities|AB Download Manager|amir1376.ABDownloadManager|ab-download-manager
+Pro Tools|Advanced IP Scanner|Famatech.AdvancedIPScanner|advanced-ip-scanner
+Multimedia Tools|AIMP (Music Player)|AIMP.AIMP|aimp
+Pro Tools|Angry IP Scanner|angryziber.AngryIPScanner|angryip
+Microsoft Tools|RDCMan|Microsoft.Sysinternals.RDCMan|rdcman
+Development|Bruno|Bruno.Bruno|bruno
+Utilities|BlurAutoClicker|Blur009.BlurAutoClicker|
+Games|Cemu|Cemu.Cemu|cemu
+Development|ChatGPT Desktop|9NT1R1C2HH7J|
+Communications|Chatterino|ChatterinoTeam.Chatterino|chatterino
+Pro Tools|Cinebench R23|Maxon.CinebenchR23|
+Development|Claude Desktop|Anthropic.Claude|claude
+Development|Claude Code|Anthropic.ClaudeCode|claude-code
+Development|Codex|OpenAI.Codex|codex
+Development|Cursor|Anysphere.Cursor|cursoride
+Microsoft Tools|DISMTools|CodingWondersSoftware.DISMTools.Stable|dismtools
+Microsoft Tools|NTLite|Nlitesoft.NTLite|ntlite-free
+Communications|Dorion|SpikeHD.Dorion|dorion
+Microsoft Tools|.NET Desktop Runtime 6|Microsoft.DotNet.DesktopRuntime.6|dotnet-6.0-runtime
+Microsoft Tools|.NET Desktop Runtime 9|Microsoft.DotNet.DesktopRuntime.9|dotnet-9.0-runtime
+Microsoft Tools|.NET Desktop Runtime 10|Microsoft.DotNet.DesktopRuntime.10|dotnet-10.0-runtime
+Utilities|Dropbox|Dropbox.Dropbox|dropbox
+Multimedia Tools|EarTrumpet (Audio)|File-New-Project.EarTrumpet|eartrumpet
+Games|EmulationStation Desktop Edition|ES-DE.EmulationStation-DE|
+Utilities|Ente Auth|ente-io.auth-desktop|ente-auth
+Utilities|Files|FilesCommunity.Files|files
+Multimedia Tools|File Converter|AdrienAllard.FileConverter|file-converter
+Development|Fast Node Manager|Schniz.fnm|fnm
+Games|GeForce NOW|Nvidia.GeForceNow|nvidia-geforce-now
+Development|Git Extensions|GitExtensionsTeam.GitExtensions|gitextensions
+Development|GitHub CLI|GitHub.cli|gh
+Utilities|Google Drive|Google.GoogleDrive|googledrive
+Pro Tools|gsudo|gerardog.gsudo|gsudo
+Browsers|Helium|ImputNet.Helium|helium
+Development|Hugo|Hugo.Hugo.Extended|hugo-extended
+Pro Tools|ImHex|WerWolv.ImHex|imhex
+Multimedia Tools|ImageGlass (Image Viewer)|DuongDieuPhap.ImageGlass|imageglass
+Utilities|Internet Download Manager|Tonec.InternetDownloadManager|internet-download-manager
+Multimedia Tools|IrfanView|IrfanSkiljan.IrfanView|irfanview
+Games|Itch.io|ItchIo.Itch|itch
+Multimedia Tools|iTunes|Apple.iTunes|itunes
+Development|Amazon Corretto 8 (LTS)|Amazon.Corretto.8.JDK|corretto8jdk
+Development|Amazon Corretto 21 (LTS)|Amazon.Corretto.21.JDK|corretto21jdk
+Development|Amazon Corretto 25 (LTS)|Amazon.Corretto.25.JDK|corretto25jdk
+Selfhosted Tools|Jellyfin Media Player|Jellyfin.JellyfinMediaPlayer|jellyfin-media-player
+Development|Jetbrains Toolbox|JetBrains.Toolbox|jetbrainstoolbox
+Utilities|JPEG View|sylikc.JPEGView|jpegview
+Document|Joplin|Joplin.Joplin|joplin
+Multimedia Tools|K-Lite Codec Standard|CodecGuide.K-LiteCodecPack.Standard|k-litecodecpack-standard
+Selfhosted Tools|Kodi Media Center|XBMCFoundation.Kodi|kodi
+Development|Lazygit|JesseDuffield.lazygit|lazygit
+Selfhosted Tools|LocalSend|LocalSend.LocalSend|localsend.install
+Multimedia Tools|mpc-qt|mpc-qt.mpc-qt|mpc-qt
+Utilities|MiniTool Partition Wizard|MiniTool.PartitionWizard.Free|partitionwizard
+Games|Modrinth App|Modrinth.ModrinthApp|modrinth-app
+Multimedia Tools|Media Player Classic - Home Cinema|clsid2.mpc-hc|mpc-hc-clsid2
+Utilities|MSEdgeRedirect|rcmaehl.MSEdgeRedirect|msedgeredirect
+Pro Tools|Mullvad VPN|MullvadVPN.MullvadVPN|mullvad-app
+Multimedia Tools|nomacs|nomacs.nomacs|nomacs
+Selfhosted Tools|NetBird|Netbird.Netbird|netbird
+Document|NAPS2 (Scanner)|Cyanfish.NAPS2|naps2
+Development|Neovim|Neovim.Neovim|neovim
+Development|NodeJS|OpenJS.NodeJS|nodejs
+Development|pnpm|pnpm.pnpm|
+Microsoft Tools|NuGet|Microsoft.NuGet|nuget.commandline
+Utilities|NVCleanstall|TechPowerUp.NVCleanstall|
+Document|Okular|KDE.Okular|okular
+Document|ONLYOFFICE Desktop|ONLYOFFICE.DesktopEditors|onlyoffice
+Utilities|OPAutoClicker|OPAutoClicker.OPAutoClicker|autoclicker
+Development|OpenCode|Anomaly.OpenCode|opencode
+Utilities|OpenRGB|OpenRGB.OpenRGB|openrgb
+Pro Tools|OpenVPN Connect|OpenVPNTechnologies.OpenVPNConnect|openvpn-connect
+Utilities|Policy Plus|Fleex255.PolicyPlus|
+Multimedia Tools|Paint.NET|dotPDN.PaintDotNet|paint.net
+Document|PDF-XChange Editor|TrackerSoftware.PDF-XChangeEditor|pdfxchangeeditor
+Document|PDF24 Creator|geeksoftwareGmbH.PDF24Creator|pdf24
+Document|PDFsam Basic|PDFsam.PDFsam|pdfsam
+Selfhosted Tools|Plex Desktop|Plex.Plex|plex
+Development|Oh My Posh (Prompt)|JanDeDobbeleer.OhMyPosh|oh-my-posh
+Games|Prism Launcher|PrismLauncher.PrismLauncher|prismlauncher
+Utilities|Process Lasso|BitSum.ProcessLasso|plasso
+Utilities|Proton Authenticator|Proton.ProtonAuthenticator|protonauth
+Utilities|Proton Drive|Proton.ProtonDrive|protondrive
+Utilities|Proton Pass|Proton.ProtonPass|protonpass
+Pro Tools|Proton VPN|Proton.ProtonVPN|protonvpn
+Microsoft Tools|PsTools|Microsoft.Sysinternals.PsTools|pstools
+Development|Python3|Python.Python.3.14|python
+Utilities|qBittorrent|qBittorrent.qBittorrent|qbittorrent
+Document|QOwnNotes|pbek.QOwnNotes|qownnotes
+Communications|QTox|Tox.qTox|qtox
+Utilities|Wise Program Uninstaller (WiseCleaner)|WiseCleaner.WiseProgramUninstaller|
+Development|Rust|Rustlang.Rust.MSVC|rust
+Utilities|Nilesoft Shell|Nilesoft.Shell|nilesoft-shell
+Pro Tools|System Informer|WinsiderSS.SystemInformer|systeminformer
+Utilities|SignalRGB|WhirlwindFX.SignalRgb|
+Document|Simplenote|Automattic.Simplenote|simplenote
+Pro Tools|Simplewall|Henry++.simplewall|simplewall
+Utilities|StartAllBack|StartIsBack.StartAllBack|StartAllBack
+Development|Starship (Shell Prompt)|Starship.Starship|starship
+Games|Roblox|Roblox.Roblox|
+Selfhosted Tools|SyncTrayzor|GermanCoding.SyncTrayzor|synctrayzor
+Microsoft Tools|TCPView|Microsoft.Sysinternals.TCPView|tcpview
+Communications|TeamSpeak 3|TeamSpeakSystems.TeamSpeakClient|teamspeak
+Communications|TeamSpeak 6|TeamSpeakSystems.TeamSpeakClient.Beta.6|
+Communications|Betterbird|Betterbird.Betterbird|betterbird
+Utilities|Total Commander|Ghisler.TotalCommander|TotalCommander
+Utilities|TranslucentTB|CharlesMilette.TranslucentTB|translucenttb
+Browsers|Ungoogled Chromium|eloston.ungoogled-chromium|ungoogled-chromium
+Development|Unity Game Engine|Unity.UnityHub|unity-hub
+Development|Vagrant|Hashicorp.Vagrant|vagrant
+Communications|Vesktop|Vencord.Vesktop|
+Development|Visual Studio 2026|Microsoft.VisualStudio.Community|visualstudio2026community
+Games|Virtual Desktop Streamer|VirtualDesktop.Streamer|
+Development|VS Codium|VSCodium.VSCodium|vscodium
+Utilities|UniGetUI|Devolutions.UniGetUI|wingetui
+Utilities|WizTree|AntibodySoftware.WizTree|wiztree
+Document|Xournal++|Xournal++.Xournal++|xournalplusplus
+Development|Yarn|Yarn.Yarn|yarn
+Development|uv|astral-sh.uv|uv
+Utilities|TightVNC|GlavSoft.TightVNC|TightVNC
+Utilities|GlazeWM|glzr-io.glazewm|glazewm
+Games|CurseForge|Overwolf.CurseForge|
+Utilities|OFGB (Oh Frick Go Back)|xM4ddy.OFGB|ofgb
+Development|Zed|ZedIndustries.Zed|zed
+Document|Zotero|DigitalScholar.Zotero|zotero
+Utilities|Deskflow|Deskflow.Deskflow|deskflow
+Development|Ruby|RubyInstallerTeam.Ruby.4.0|ruby
+Development|Lua|rjpcomputing.luaforwindows|lua
+Utilities|Cloudflare WARP|Cloudflare.Warp|warp
 '@
 $Script:Apps = foreach ($line in ($Script:AppData -split "`r?`n")) {
     if (-not $line.Trim()) { continue }
     $p = $line.Split('|')
     if ($p[2]) { [pscustomobject]@{ Cat=$p[0]; Name=$p[1]; Winget=$p[2]; Choco=$p[3] } }
 }
+$Script:FossIds = @('7zip.7zip','Ablaze.Floorp','AdrienAllard.FileConverter','Amazon.Corretto.21.JDK','Amazon.Corretto.25.JDK','Amazon.Corretto.8.JDK','Anomaly.OpenCode','Audacity.Audacity','AutoHotkey.AutoHotkey','Automattic.Simplenote','Betterbird.Betterbird','Bitwarden.Bitwarden','BlenderFoundation.Blender','Blur009.BlurAutoClicker','Brave.Brave','Bruno.Bruno','Cemu.Cemu','CharlesMilette.TranslucentTB','ChatterinoTeam.Chatterino','CodingWondersSoftware.DISMTools.Stable','CrystalDewWorld.CrystalDiskInfo','CrystalDewWorld.CrystalDiskMark','Cyanfish.NAPS2','Deskflow.Deskflow','Devolutions.UniGetUI','DigitalScholar.Zotero','DuongDieuPhap.ImageGlass','ES-DE.EmulationStation-DE','Element.Element','File-New-Project.EarTrumpet','FilesCommunity.Files','Fleex255.PolicyPlus','GIMP.GIMP.3','GermanCoding.SyncTrayzor','Giorgiotani.Peazip','Git.Git','GitExtensionsTeam.GitExtensions','GitHub.GitHubDesktop','GitHub.cli','GlavSoft.TightVNC','GlennDelahoy.SnappyDriverInstallerOrigin','GoLang.Go','HandBrake.HandBrake','Henry++.simplewall','HeroicGamesLauncher.HeroicGamesLauncher','Hibbiki.Chromium','Hugo.Hugo.Extended','ImputNet.Helium','Insecure.Nmap','ItchIo.Itch','JanDeDobbeleer.OhMyPosh','Jellyfin.JellyfinMediaPlayer','Jellyfin.Server','JesseDuffield.lazygit','Joplin.Joplin','KDE.Krita','KDE.Okular','KeePassXCTeam.KeePassXC','Kitware.CMake','Klocman.BulkCrapUninstaller','LibreWolf.LibreWolf','LizardByte.Sunshine','LocalSend.LocalSend','M2Team.NanaZip','Microsoft.DotNet.DesktopRuntime.10','Microsoft.DotNet.DesktopRuntime.6','Microsoft.DotNet.DesktopRuntime.8','Microsoft.DotNet.DesktopRuntime.9','Microsoft.NuGet','Microsoft.PowerShell','Microsoft.PowerToys','Microsoft.VisualStudioCode','Microsoft.WindowsTerminal','Modrinth.ModrinthApp','MoonlightGameStreamingProject.Moonlight','Mozilla.Firefox','Mozilla.Firefox.ESR','Mozilla.Thunderbird','MullvadVPN.MullvadBrowser','MullvadVPN.MullvadVPN','Neovim.Neovim','Netbird.Netbird','Nextcloud.NextcloudDesktop','Nilesoft.Shell','Notepad++.Notepad++','OBSProject.OBSStudio','ONLYOFFICE.DesktopEditors','OpenAI.Codex','OpenJS.NodeJS','OpenJS.NodeJS.LTS','OpenRGB.OpenRGB','OpenWhisperSystems.Signal','Oracle.VirtualBox','PDFsam.PDFsam','Playnite.Playnite','PrismLauncher.PrismLauncher','Proton.ProtonAuthenticator','Proton.ProtonDrive','Proton.ProtonMail','Proton.ProtonPass','Proton.ProtonVPN','PuTTY.PuTTY','Python.Python.3.14','RubyInstallerTeam.Ruby.4.0','Rufus.Rufus','Rustlang.Rust.MSVC','Schniz.fnm','ShareX.ShareX','SpikeHD.Dorion','Starship.Starship','SumatraPDF.SumatraPDF','Syncthing.Syncthing','Telegram.TelegramDesktop','TheDocumentFoundation.LibreOffice','TorProject.TorBrowser','Tox.qTox','VSCodium.VSCodium','Vencord.Vesktop','Ventoy.Ventoy','VideoLAN.VLC','Wagnardsoft.DisplayDriverUninstaller','Waterfox.Waterfox','WerWolv.ImHex','WinDirStat.WinDirStat','WinSCP.WinSCP','WinsiderSS.SystemInformer','WireGuard.WireGuard','WiresharkFoundation.Wireshark','XBMCFoundation.Kodi','Xournal++.Xournal++','Yarn.Yarn','ZedIndustries.Zed','Zen-Team.Zen-Browser','amir1376.ABDownloadManager','angryziber.AngryIPScanner','astral-sh.uv','calibre.calibre','clsid2.mpc-hc','eloston.ungoogled-chromium','ente-io.auth-desktop','gerardog.gsudo','glzr-io.glazewm','mpc-qt.mpc-qt','nomacs.nomacs','pbek.QOwnNotes','pnpm.pnpm','qBittorrent.qBittorrent','rcmaehl.MSEdgeRedirect','rjpcomputing.luaforwindows','shinchiro.mpv','sylikc.JPEGView','xM4ddy.OFGB')
 $Script:AppCats = @('Browsers','Communications','Development','Programming','Document','Games','Microsoft Tools','Multimedia Tools','Pro Tools','Selfhosted Tools','Utilities','Compression','Remote Desktop','Android Emulators','Hardware Monitoring','Drivers')
 # ---- App icons: favicons downloaded in the background, cached, letter tile as fallback -------------
 $Script:IconDir = Join-Path $Script:Root 'icons'; $null = New-Item -ItemType Directory -Force $Script:IconDir
@@ -678,6 +944,136 @@ uTorrent=utorrent.com
 BiglyBT=biglybt.com
 Tixati=tixati.com
 Free Download Manager=freedownloadmanager.org
+1Password=1password.com
+AB Download Manager=abdownloadmanager.com
+Advanced IP Scanner=advanced-ip-scanner.com
+AIMP (Music Player)=aimp.ru
+Angry IP Scanner=angryip.org
+RDCMan=learn.microsoft.com
+Bruno=usebruno.com
+BlurAutoClicker=autoclicker.blur009.com
+Cemu=cemu.info
+ChatGPT Desktop=openai.com
+Chatterino=chatterino.com
+Cinebench R23=maxon.net
+Claude Desktop=claude.ai
+Claude Code=code.claude.com
+Codex=developers.openai.com
+Cursor=cursor.com
+DISMTools=github.com
+NTLite=ntlite.com
+Dorion=spikehd.dev
+.NET Desktop Runtime 6=dotnet.microsoft.com
+.NET Desktop Runtime 9=dotnet.microsoft.com
+.NET Desktop Runtime 10=dotnet.microsoft.com
+Dropbox=dropbox.com
+EarTrumpet (Audio)=eartrumpet.app
+EmulationStation Desktop Edition=es-de.org
+Ente Auth=ente.io
+Files=files.community
+File Converter=file-converter.io
+Fast Node Manager=github.com
+GeForce NOW=nvidia.com
+Git Extensions=gitextensions.github.io
+GitHub CLI=cli.github.com
+Google Drive=google.com
+gsudo=github.com
+Helium=helium.computer
+Hugo=gohugo.io
+ImHex=imhex.werwolv.net
+ImageGlass (Image Viewer)=imageglass.org
+Internet Download Manager=internetdownloadmanager.com
+IrfanView=irfanview.com
+Itch.io=itch.io
+iTunes=apple.com
+Amazon Corretto 8 (LTS)=aws.amazon.com
+Amazon Corretto 21 (LTS)=aws.amazon.com
+Amazon Corretto 25 (LTS)=aws.amazon.com
+Jellyfin Media Player=jellyfin.org
+Jetbrains Toolbox=jetbrains.com
+JPEG View=github.com
+Joplin=joplinapp.org
+K-Lite Codec Standard=codecguide.com
+Kodi Media Center=kodi.tv
+Lazygit=github.com
+LocalSend=localsend.org
+mpc-qt=mpc-qt.github.io
+MiniTool Partition Wizard=partitionwizard.com
+Modrinth App=modrinth.com
+Media Player Classic - Home Cinema=mpc-hc.org
+MSEdgeRedirect=github.com
+Mullvad VPN=mullvad.net
+nomacs=nomacs.org
+NetBird=netbird.io
+NAPS2 (Scanner)=naps2.com
+Neovim=neovim.io
+NodeJS=nodejs.org
+pnpm=pnpm.io
+NuGet=nuget.org
+NVCleanstall=techpowerup.com
+Okular=okular.kde.org
+ONLYOFFICE Desktop=onlyoffice.com
+OPAutoClicker=opautoclicker.com
+OpenCode=opencode.ai
+OpenRGB=openrgb.org
+OpenVPN Connect=openvpn.net
+Policy Plus=github.com
+Paint.NET=getpaint.net
+PDF-XChange Editor=pdf-xchange.com
+PDF24 Creator=tools.pdf24.org
+PDFsam Basic=pdfsam.org
+Plex Desktop=plex.tv
+Oh My Posh (Prompt)=ohmyposh.dev
+Prism Launcher=prismlauncher.org
+Process Lasso=bitsum.com
+Proton Authenticator=proton.me
+Proton Drive=proton.me
+Proton Pass=proton.me
+Proton VPN=protonvpn.com
+PsTools=learn.microsoft.com
+Python3=python.org
+qBittorrent=qbittorrent.org
+QOwnNotes=qownnotes.org
+QTox=qtox.github.io
+Wise Program Uninstaller (WiseCleaner)=wisecleaner.com
+Rust=rust-lang.org
+Nilesoft Shell=nilesoft.org
+System Informer=systeminformer.com
+SignalRGB=signalrgb.com
+Simplenote=simplenote.com
+Simplewall=github.com
+StartAllBack=startallback.com
+Starship (Shell Prompt)=starship.rs
+Roblox=roblox.com
+SyncTrayzor=github.com
+TCPView=docs.microsoft.com
+TeamSpeak 3=teamspeak.com
+TeamSpeak 6=teamspeak.com
+Betterbird=betterbird.eu
+Total Commander=ghisler.com
+TranslucentTB=translucenttb.github.io
+Ungoogled Chromium=github.com
+Unity Game Engine=unity.com
+Vagrant=developer.hashicorp.com
+Vesktop=vesktop.dev
+Visual Studio 2026=visualstudio.microsoft.com
+Virtual Desktop Streamer=vrdesktop.net
+VS Codium=vscodium.com
+UniGetUI=devolutions.net
+WizTree=wiztreefree.com
+Xournal++=xournalpp.github.io
+Yarn=yarnpkg.com
+uv=docs.astral.sh
+TightVNC=tightvnc.com
+GlazeWM=github.com
+CurseForge=overwolf.com
+OFGB (Oh Frick Go Back)=github.com
+Zed=zed.dev
+Zotero=zotero.org
+Deskflow=github.com
+Ruby=rubyinstaller.org
+Lua=github.com
+Cloudflare WARP=one.one.one.one
 '@ -split "`r?`n" | ? { $_ -match '=' } | % { $i = $_.LastIndexOf('='); $Script:DomainMap[$_.Substring(0,$i)] = $_.Substring($i+1) }
 # Apps with an explicit extra-brand name are covered above; catalog names that appear twice (7-Zip) share one icon.
 
@@ -724,8 +1120,8 @@ function Start-IconDownloads {
     $Script:IconTimer.Start() }
 # ---- Tweak catalog ---------------------------------------------------------
 $Script:Tweaks = New-Object System.Collections.ArrayList
-function Add-Tweak { param($Id,$Cat,$Name,$Desc,[scriptblock]$Apply,[scriptblock]$Undo=$null,[switch]$Win11)
-    [void]$Script:Tweaks.Add([pscustomobject]@{Id=$Id;Cat=$Cat;Name=$Name;Desc=$Desc;Apply=$Apply;Undo=$Undo;Win11Only=[bool]$Win11}) }
+function Add-Tweak { param($Id,$Cat,$Name,$Desc,[scriptblock]$Apply,[scriptblock]$Undo=$null,[switch]$Win11,[scriptblock]$Check=$null)
+    [void]$Script:Tweaks.Add([pscustomobject]@{Id=$Id;Cat=$Cat;Name=$Name;Desc=$Desc;Apply=$Apply;Undo=$Undo;Win11Only=[bool]$Win11;Check=$Check}) }
 $HKCU='HKCU:\Software\Microsoft\Windows\CurrentVersion'; $HKLMp='HKLM:\SOFTWARE\Policies\Microsoft\Windows'
 
 # ===== Performance & Gaming =====
@@ -915,7 +1311,551 @@ Add-Tweak 'misc.restoreon' 'System' 'Enable System Protection on C:' 'Ensures re
 Add-Tweak 'misc.bsodauto' 'System' 'Show BSOD details & pause on error' 'Disables auto-restart on crash for diagnosis.' {
   Set-RegTracked 'misc.bsodauto' 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' 'AutoReboot' 0; Set-RegTracked 'misc.bsodauto' 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' 'DisplayParameters' 1 }
 
-$Script:TweakCats = @('Performance & Gaming','Privacy & Telemetry','Debloat','File Explorer','Startup','Power Plans','Services','Windows Update','Network','System')
+# ===== v8: tweaks ported from WinUtil 26.12.13 =====
+Add-Tweak 'wx.revertstartmenu' 'Essential (WinUtil)' 'Start Menu Previous Layout - Enable' 'Bring back the old Start Menu layout from before the gradual rollout of the new one in 25H2. On newer versions of Windows !!THIS TWEAK WILL NOT WORK!!' {
+  Set-RegTracked 'wx.revertstartmenu' 'HKLM:\SYSTEM\ControlSet001\Control\FeatureManagement\Overrides\8\3036241548' 'EnabledState' 1 'DWord'
+} $null -Check { (Test-RegVal 'HKLM:\SYSTEM\ControlSet001\Control\FeatureManagement\Overrides\8\3036241548' 'EnabledState' '1') }
+Add-Tweak 'wx.disablestoresearch' 'Essential (WinUtil)' 'Microsoft Store Recommended Search Results - Disable' 'Blocks Store search catalogs and all new files directly in the Store LocalState folder. This may affect other Store functionality. Undo restores permissions saved by WinUtil; older restrictions without saved state are left unchanged.' {
+  Set-WinUtilStoreSearch
+} {
+  Invoke-Undo 'wx.disablestoresearch'
+  Set-WinUtilStoreSearch -Undo
+}
+Add-Tweak 'wx.svchostsplitting' 'Essential (WinUtil)' 'svchost.exe Splitting - Disable' 'Disables service-host splitting to reduce the number of svchost.exe processes and modestly lower memory overhead. Recommended for low-performance systems with 12 GB of RAM or less. Can interfere with Xbox services. Restart Windows after changing this setting.' {
+        # A threshold above the physical memory disables svchost service splitting
+      $Memory = (Get-CimInstance Win32_PhysicalMemory | Measure-Object Capacity -Sum).Sum / 1KB
+      Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control" -Name SvcHostSplitThresholdInKB -Value $Memory -Type DWord
+      
+} {
+  Invoke-Undo 'wx.svchostsplitting'
+        # Windows client default (0x380000): splitting back on
+      Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control" -Name SvcHostSplitThresholdInKB -Value 3670016 -Type DWord -Force
+      
+}
+Add-Tweak 'wx.consumerfeatures' 'Essential (WinUtil)' 'ConsumerFeatures - Disable' 'Stops promoted app installs and reduces app suggestions from Microsoft Store content.' {
+  Set-RegTracked 'wx.consumerfeatures' 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent' 'DisableWindowsConsumerFeatures' 1 'DWord'
+} $null -Check { (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent' 'DisableWindowsConsumerFeatures' '1') }
+Add-Tweak 'wx.disablebitlocker' 'Essential (WinUtil)' 'BitLocker - Disable' 'Disables BitLocker.' {
+        $bitLockerVolume = Get-BitLockerVolume -MountPoint $Env:SystemDrive -ErrorAction Stop
+
+      if ($bitLockerVolume.VolumeStatus -eq 'FullyDecrypted') {
+          Write-Host "BitLocker is already disabled on $($Env:SystemDrive)."
+      } else {
+          Disable-BitLocker -MountPoint $Env:SystemDrive -ErrorAction Stop
+      }
+      
+} {
+  Invoke-Undo 'wx.disablebitlocker'
+  Enable-BitLocker -MountPoint $Env:SystemDrive
+}
+Add-Tweak 'wx.endtaskontaskbar' 'Essential (WinUtil)' 'End Task With Right Click - Enable' 'Enables option to end task when right-clicking a program in the taskbar.' {
+  Set-RegTracked 'wx.endtaskontaskbar' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings' 'TaskbarEndTask' 1 'DWord'
+} $null -Check { (Test-RegVal 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings' 'TaskbarEndTask' '1') }
+Add-Tweak 'wx.wpbt' 'Essential (WinUtil)' 'Windows Platform Binary Table (WPBT) - Disable' 'If enabled, WPBT allows your computer vendor to execute programs at boot time, such as anti-theft software, software drivers, as well as force install software without user consent. Poses potential security risk.' {
+  Set-RegTracked 'wx.wpbt' 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'DisableWpbtExecution' 1 'DWord'
+} $null -Check { (Test-RegVal 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'DisableWpbtExecution' '1') }
+Add-Tweak 'wx.preventdevicemetadatafromnetwork' 'Essential (WinUtil)' 'Prevent Device Companion Apps' 'Prevents additional software from being installed when plugging in devices (e.g. Ads when plugging in a monitor). Poses potential security risk.' {
+  Set-RegTracked 'wx.preventdevicemetadatafromnetwork' 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Device Metadata' 'PreventDeviceMetadataFromNetwork' 1 'DWord'
+} $null -Check { (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Device Metadata' 'PreventDeviceMetadataFromNetwork' '1') }
+Add-Tweak 'wx.disablenotifications' 'Essential (WinUtil)' 'System Tray Notifications & Calendar - Disable' 'Disables all Notifications INCLUDING Calendar.' {
+  Set-RegTracked 'wx.disablenotifications' 'HKCU:\Software\Policies\Microsoft\Windows\Explorer' 'DisableNotificationCenter' 1 'DWord'
+  Set-RegTracked 'wx.disablenotifications' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications' 'ToastEnabled' 0 'DWord'
+} $null -Check { (Test-RegVal 'HKCU:\Software\Policies\Microsoft\Windows\Explorer' 'DisableNotificationCenter' '1') -and (Test-RegVal 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications' 'ToastEnabled' '0') }
+Add-Tweak 'wx.services' 'Essential (WinUtil)' 'Services - Set to Manual' 'Sets some services to Manual startup.' {
+  Set-ServiceTracked 'wx.services' 'CscService' 'Disabled'
+  Set-ServiceTracked 'wx.services' 'DiagTrack' 'Disabled'
+  Set-ServiceTracked 'wx.services' 'MapsBroker' 'Manual'
+  Set-ServiceTracked 'wx.services' 'StorSvc' 'Manual'
+  Set-ServiceTracked 'wx.services' 'SharedAccess' 'Disabled'
+} $null
+Add-Tweak 'wx.storage' 'Essential (WinUtil)' 'Storage Sense - Disable' 'Storage Sense deletes temp files automatically.' {
+  Set-RegTracked 'wx.storage' 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy' '01' 0 'DWord'
+} $null -Check { (Test-RegVal 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy' '01' '0') }
+Add-Tweak 'wx.removehomeandgallery' 'Essential (WinUtil)' 'File Explorer Home and Gallery - Disable' 'Removes the Home and Gallery from Explorer and sets This PC as default.' {
+  Set-RegTracked 'wx.removehomeandgallery' 'HKCU:\Software\Classes\CLSID\{f874310e-b6b7-47dc-bc84-b9e6b38f5903}' 'System.IsPinnedToNameSpaceTree' 0 'DWord'
+  Set-RegTracked 'wx.removehomeandgallery' 'HKCU:\Software\Classes\CLSID\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}' 'System.IsPinnedToNameSpaceTree' 0 'DWord'
+  Set-RegTracked 'wx.removehomeandgallery' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'LaunchTo' 1 'DWord'
+} $null -Check { (Test-RegVal 'HKCU:\Software\Classes\CLSID\{f874310e-b6b7-47dc-bc84-b9e6b38f5903}' 'System.IsPinnedToNameSpaceTree' '0') -and (Test-RegVal 'HKCU:\Software\Classes\CLSID\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}' 'System.IsPinnedToNameSpaceTree' '0') -and (Test-RegVal 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'LaunchTo' '1') }
+Add-Tweak 'wx.disableexplorerautodiscovery' 'Essential (WinUtil)' 'File Explorer Automatic Folder Discovery - Disable' 'Windows Explorer automatically tries to guess the type of the folder based on its contents, slowing down the browsing experience. WARNING! Will disable File Explorer grouping.' {
+        # Previously detected folders
+      $bags = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags"
+
+      # Folder types lookup table
+      $bagMRU = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU"
+
+      # Save current folder views so undo can put them back
+      $backup = "$Env:LocalAppData\winutil\FolderViews"
+      $hasBackup = Test-Path -LiteralPath "$backup\Saved"
+      if (!$hasBackup -and ((Test-Path -LiteralPath "$backup\Bags.reg") -or (Test-Path -LiteralPath "$backup\BagMRU.reg"))) {
+        Write-Warning "The folder view backup in $backup is incomplete, leaving folder views untouched"
+        return
+      }
+      if (!$hasBackup) {
+        New-Item -Path $backup -ItemType Directory -Force -ErrorAction Stop | Out-Null
+        $saved = $true
+        if (Test-Path $bags) {
+          reg export "HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags" "$backup\Bags.reg" /y | Out-Null
+          $saved = $LASTEXITCODE -eq 0
+        }
+        if ($saved -and (Test-Path $bagMRU)) {
+          reg export "HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU" "$backup\BagMRU.reg" /y | Out-Null
+          $saved = $LASTEXITCODE -eq 0
+        }
+        if (!$saved) {
+          Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Warning "Could not back up folder views, leaving them untouched"
+          return
+        }
+        # Also record an originally empty view database, and keep the first snapshot for retries
+        Set-Content -LiteralPath "$backup\Saved" -Value 'Original folder views saved' -ErrorAction Stop
+        Write-Host "Saved folder views to $backup"
+      }
+
+      # Flush Explorer view database. Explorer creates these keys only after a folder
+      # view has been saved, so skip them when missing or already removed
+      if (Test-Path $bags) {
+        Remove-Item -Path $bags -Recurse -Force
+        Write-Host "Removed $bags"
+      }
+
+      if (Test-Path $bagMRU) {
+        Remove-Item -Path $bagMRU -Recurse -Force
+        Write-Host "Removed $bagMRU"
+      }
+
+      # Every folder
+      $allFolders = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell"
+
+      if (!(Test-Path $allFolders)) {
+        New-Item -Path $allFolders -Force
+        Write-Host "Created $allFolders"
+      }
+
+      # Generic view
+      New-ItemProperty -Path $allFolders -Name "FolderType" -Value "NotSpecified" -PropertyType String -Force
+      Write-Host "Set FolderType to NotSpecified"
+
+      Write-Host Please sign out and back in, or restart your computer to apply the changes!
+      
+} {
+  Invoke-Undo 'wx.disableexplorerautodiscovery'
+        # Previously detected folders
+      $bags = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags"
+
+      # Folder types lookup table
+      $bagMRU = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU"
+
+      # Read the saved folder views once and check them before removing anything.
+      # The checked copy is what gets imported, so the file can't be swapped in between
+      $backup = "$Env:LocalAppData\winutil\FolderViews"
+      if (!(Test-Path -LiteralPath "$backup\Saved") -and ((Test-Path -LiteralPath "$backup\Bags.reg") -or (Test-Path -LiteralPath "$backup\BagMRU.reg"))) {
+        Write-Warning "The folder view backup in $backup is incomplete, leaving folder views untouched"
+        return
+      }
+      $allowedKey = '^\[HKEY_CURRENT_USER\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\(?:Bags|BagMRU)(?:\\[^\]]*)?\]\s*$'
+      $saved = @()
+      foreach ($f in "$backup\Bags.reg", "$backup\BagMRU.reg") {
+        if (Test-Path -LiteralPath $f) {
+          $text = Get-Content -LiteralPath $f -Raw -ErrorAction Stop
+          if ($text -split "`r?`n" | Where-Object { $_.TrimStart().StartsWith("[") -and $_.TrimStart() -notmatch $allowedKey }) {
+            Write-Warning "Backup in $backup has unexpected keys, leaving folder views untouched"
+            return
+          }
+          $saved += $text
+        }
+      }
+
+      # Flush Explorer view database. Explorer creates these keys only after a folder
+      # view has been saved, so skip them when missing or already removed
+      if (Test-Path $bags) {
+        Remove-Item -Path $bags -Recurse -Force
+        Write-Host "Removed $bags"
+      }
+
+      if (Test-Path $bagMRU) {
+        Remove-Item -Path $bagMRU -Recurse -Force
+        Write-Host "Removed $bagMRU"
+      }
+
+      # Put back the folder views saved when the tweak was applied
+      if ($saved.Count -gt 0) {
+        $restored = $true
+        foreach ($text in $saved) {
+          # Only the admin that creates a file in Windows\Temp can change it
+          $tmp = "$Env:SystemRoot\Temp\winutil-$([guid]::NewGuid()).reg"
+          Set-Content -LiteralPath $tmp -Value $text -Encoding Unicode -ErrorAction Stop
+          reg import $tmp 2>&1 | Out-Null
+          $restored = $restored -and $LASTEXITCODE -eq 0
+          Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+        if ($restored) {
+          Write-Host "Restored folder views from $backup"
+        } else {
+          Write-Warning "Could not fully restore folder views, the backup is still in $backup"
+        }
+      } else {
+        Write-Host "No saved folder views found, Explorer will use default views"
+      }
+
+      Write-Host Please sign out and back in, or restart your computer to apply the changes!
+      
+}
+Add-Tweak 'wx.windowsai' 'Essential (WinUtil)' 'Windows AI - Disable And Remove' 'Removes and disables all AI features/packages' {
+  Set-RegTracked 'wx.windowsai' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'SettingsPageVisibility' 'hide:aicomponents' 'String'
+  Set-RegTracked 'wx.windowsai' 'HKLM:\SOFTWARE\Policies\WindowsNotepad' 'DisableAIFeatures' 1 'DWord'
+        $Appx = (Get-AppxPackage MicrosoftWindows.Client.CoreAI).PackageFullName
+      $Sid = (Get-LocalUser $Env:UserName).Sid.Value
+
+      New-Item "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\EndOfLife\$Sid\$Appx" -Force
+
+      Get-AppxPackage -AllUsers "*Copilot*" | Remove-AppxPackage -AllUsers
+      winget uninstall -e --name "Copilot" --silent --force --accept-source-agreements 2>$null
+      Get-AppxPackage -AllUsers Microsoft.MicrosoftOfficeHub | Remove-AppxPackage -AllUsers
+
+      if ($Appx) {
+          Remove-AppxPackage $Appx
+      }
+
+      # WSAIFabricSvc only exists on some Windows 11 builds; without the guard a
+      # missing service aborts the rest of this script block and Recall stays enabled
+      if (Get-Service -Name WSAIFabricSvc -ErrorAction SilentlyContinue) {
+          Set-Service -Name WSAIFabricSvc -StartupType Disabled
+      }
+      # Store/MSIX PowerShell 7 can hang or fail COM activation in DISM.
+      $RecallCommand = {
+          Disable-WindowsOptionalFeature -FeatureName Recall -Online -NoRestart -ErrorAction Stop | Out-Null
+      }
+      $RecallOutput = powershell.exe -NoProfile -NonInteractive -Command $RecallCommand 2>&1
+      if ($LASTEXITCODE -ne 0) {
+          throw "Failed to disable Recall (exit code $LASTEXITCODE): $(($RecallOutput | Out-String).Trim())"
+      }
+      $RecallOutput | ForEach-Object { Write-Host $_ }
+
+      Write-Host "Windows AI Disabled"
+      
+} $null
+Add-Tweak 'wx.bravedebloat' 'Advanced - Caution' 'Brave Browser - Debloat' 'Disables various annoyances like Brave Rewards, Leo AI, Crypto Wallet and VPN.' {
+  Set-RegTracked 'wx.bravedebloat' 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveRewardsDisabled' 1 'DWord'
+  Set-RegTracked 'wx.bravedebloat' 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveWalletDisabled' 1 'DWord'
+  Set-RegTracked 'wx.bravedebloat' 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveVPNDisabled' 1 'DWord'
+  Set-RegTracked 'wx.bravedebloat' 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveAIChatEnabled' 0 'DWord'
+  Set-RegTracked 'wx.bravedebloat' 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveStatsPingEnabled' 0 'DWord'
+  Set-RegTracked 'wx.bravedebloat' 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveNewsDisabled' 1 'DWord'
+  Set-RegTracked 'wx.bravedebloat' 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveTalkDisabled' 1 'DWord'
+  Set-RegTracked 'wx.bravedebloat' 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'TorDisabled' 1 'DWord'
+  Set-RegTracked 'wx.bravedebloat' 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveP3AEnabled' 0 'DWord'
+  Set-RegTracked 'wx.bravedebloat' 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'UrlKeyedAnonymizedDataCollectionEnabled' 0 'DWord'
+  Set-RegTracked 'wx.bravedebloat' 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'SafeBrowsingExtendedReportingEnabled' 0 'DWord'
+  Set-RegTracked 'wx.bravedebloat' 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'MetricsReportingEnabled' 0 'DWord'
+} $null -Check { (Test-RegVal 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveRewardsDisabled' '1') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveWalletDisabled' '1') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveVPNDisabled' '1') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveAIChatEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveStatsPingEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveNewsDisabled' '1') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveTalkDisabled' '1') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'TorDisabled' '1') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'BraveP3AEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'UrlKeyedAnonymizedDataCollectionEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'SafeBrowsingExtendedReportingEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' 'MetricsReportingEnabled' '0') }
+Add-Tweak 'wx.disablewarningforunsignedrdp' 'Advanced - Caution' 'RDP Unsigned File Warnings - Disable' 'Disables warnings shown when launching unsigned RDP files introduced with the latest Windows 10 and 11 updates.' {
+  Set-RegTracked 'wx.disablewarningforunsignedrdp' 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\Client' 'RedirectionWarningDialogVersion' 1 'DWord'
+  Set-RegTracked 'wx.disablewarningforunsignedrdp' 'HKCU:\SOFTWARE\Microsoft\Terminal Server Client' 'RdpLaunchConsentAccepted' 1 'DWord'
+} $null -Check { (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\Client' 'RedirectionWarningDialogVersion' '1') -and (Test-RegVal 'HKCU:\SOFTWARE\Microsoft\Terminal Server Client' 'RdpLaunchConsentAccepted' '1') }
+Add-Tweak 'wx.edgedebloat' 'Advanced - Caution' 'Microsoft Edge - Debloat' 'Disables various telemetry options, popups, and other annoyances in Edge.' {
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\EdgeUpdate' 'CreateDesktopShortcutDefault' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'PersonalizationReportingEnabled' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallBlocklist' '1' 'ofefcgjbeghpigppfmkologfjadafddi' 'String'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'ShowRecommendationsEnabled' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'HideFirstRunExperience' 1 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'UserFeedbackAllowed' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'ConfigureDoNotTrack' 1 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'AlternateErrorPagesEnabled' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'EdgeCollectionsEnabled' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'EdgeShoppingAssistantEnabled' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'MicrosoftEdgeInsiderPromotionEnabled' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'ShowMicrosoftRewards' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'WebWidgetAllowed' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'DiagnosticData' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'EdgeAssetDeliveryServiceEnabled' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'WalletDonationEnabled' 0 'DWord'
+  Set-RegTracked 'wx.edgedebloat' 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'DefaultBrowserSettingsCampaignEnabled' 0 'DWord'
+} $null -Check { (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\EdgeUpdate' 'CreateDesktopShortcutDefault' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'PersonalizationReportingEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallBlocklist' '1' 'ofefcgjbeghpigppfmkologfjadafddi') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'ShowRecommendationsEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'HideFirstRunExperience' '1') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'UserFeedbackAllowed' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'ConfigureDoNotTrack' '1') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'AlternateErrorPagesEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'EdgeCollectionsEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'EdgeShoppingAssistantEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'MicrosoftEdgeInsiderPromotionEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'ShowMicrosoftRewards' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'WebWidgetAllowed' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'DiagnosticData' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'EdgeAssetDeliveryServiceEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'WalletDonationEnabled' '0') -and (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'DefaultBrowserSettingsCampaignEnabled' '0') }
+Add-Tweak 'wx.removeedge' 'Advanced - Caution' 'Microsoft Edge - Remove' 'Uninstalls Microsoft Edge by creating dummy MicrosoftEdge.exe file in the legacy Edge folder. This tricks Windows into unlocking the official Edge uninstaller allowing for a system-level removal.' {
+        $EdgeAppDir = "$Env:ProgramFiles (x86)\Microsoft\Edge\Application"
+      $Path = $null
+      if (Test-Path -LiteralPath $EdgeAppDir -ErrorAction Stop) {
+          $InstallerPattern = Join-Path $EdgeAppDir "*\Installer\setup.exe"
+          if (Test-Path -Path $InstallerPattern -ErrorAction Stop) {
+              $Path = Resolve-Path -Path $InstallerPattern -ErrorAction Stop | Select-Object -Last 1
+          }
+      }
+
+      if ($Path) {
+          New-Item -Path "$Env:SystemRoot\SystemApps\Microsoft.MicrosoftEdge_8wekyb3d8bbwe\MicrosoftEdge.exe" -Force
+          Start-Process -FilePath $Path -ArgumentList "--uninstall --system-level --force-uninstall --delete-profile" -Wait
+          Write-Host "Microsoft Edge was removed"
+      } else {
+          Write-Host "Microsoft Edge is not installed"
+      }
+      
+} {
+  Invoke-Undo 'wx.removeedge'
+        Write-Host "Installing Microsoft Edge..."
+      winget install Microsoft.Edge --source winget
+      
+}
+Add-Tweak 'wx.utc' 'Advanced - Caution' 'Date & Time - Set Time to UTC' 'Essential for computers that are dual booting. Fixes the time sync with Linux systems.' {
+  Set-RegTracked 'wx.utc' 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' 'RealTimeIsUniversal' 1 'QWord'
+} $null -Check { (Test-RegVal 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' 'RealTimeIsUniversal' '1') }
+Add-Tweak 'wx.reservedstorage' 'Advanced - Caution' 'Disable Reserved Storage' 'Disables Windows Reserved Storage (7-10 GB held for updates/temp files). Recommended only on small drives. Re-enable before major Windows feature updates to avoid installation failures.' {
+  DISM /Online /Set-ReservedStorageState /State:Disabled
+} {
+  Invoke-Undo 'wx.reservedstorage'
+  DISM /Online /Set-ReservedStorageState /State:Enabled
+}
+Add-Tweak 'wx.razerblock' 'Advanced - Caution' 'Razer Software Auto-Install - Disable' 'Blocks ALL Razer Software installations. The hardware works fine without any software.' {
+  Set-RegTracked 'wx.razerblock' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching' 'SearchOrderConfig' 0 'DWord'
+  Set-RegTracked 'wx.razerblock' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Device Installer' 'DisableCoInstallers' 1 'DWord'
+        $RazerPath = "$Env:SystemRoot\Installer\Razer"
+
+      if (Test-Path $RazerPath) {
+        Remove-Item $RazerPath\* -Recurse -Force
+      } else {
+        New-Item -Path $RazerPath -ItemType Directory
+      }
+
+      icacls $RazerPath /deny "*S-1-1-0:(W)"
+      
+} {
+  Invoke-Undo 'wx.razerblock'
+        icacls "$Env:SystemRoot\Installer\Razer" /remove:d *S-1-1-0
+      
+}
+Add-Tweak 'wx.logiblock' 'Advanced - Caution' 'Logitech Download Assistant Auto-Install - Disable' 'Blocks the Logi Download Assistant that Windows Update keeps reinstalling with Logitech device drivers. Logitech hardware keeps working without it.' {
+        Stop-Process -Name "logi_download_assistant" -Force -ErrorAction SilentlyContinue
+
+      $ProgramFiles64 = if ($Env:ProgramW6432) { $Env:ProgramW6432 } else { $Env:ProgramFiles }
+      $LogiPath = "$ProgramFiles64\LogiDownloadAssistant"
+
+      if (Test-Path $LogiPath) {
+        Remove-Item $LogiPath\* -Recurse -Force
+      } else {
+        New-Item -Path $LogiPath -ItemType Directory
+      }
+
+      icacls $LogiPath /deny "*S-1-1-0:(W)"
+      if ($LASTEXITCODE -ne 0) { throw "icacls failed to deny write access on $LogiPath (exit code $LASTEXITCODE)" }
+      
+} {
+  Invoke-Undo 'wx.logiblock'
+        $ProgramFiles64 = if ($Env:ProgramW6432) { $Env:ProgramW6432 } else { $Env:ProgramFiles }
+      $LogiPath = "$ProgramFiles64\LogiDownloadAssistant"
+
+      if (Test-Path $LogiPath) {
+        icacls $LogiPath /remove:d "*S-1-1-0"
+        if ($LASTEXITCODE -ne 0) { throw "icacls failed to remove the write-deny rule on $LogiPath (exit code $LASTEXITCODE)" }
+      }
+      
+}
+Add-Tweak 'wx.blockadobenet' 'Advanced - Caution' 'Adobe URL Block List - Enable' 'Reduces user interruptions by selectively blocking connections to Adobe''s activation and telemetry servers. Credit: Ruddernation-Designs' {
+        $hostsUrl = Invoke-RestMethod -Uri https://github.com/Ruddernation-Designs/Adobe-URL-Block-List/raw/refs/heads/master/hosts
+      Add-Content -Path "$Env:SystemRoot\System32\drivers\etc\hosts" -Value $hostsUrl
+
+      ipconfig /flushdns
+      Write-Host 'Added Adobe url block list from host file'
+      
+} {
+  Invoke-Undo 'wx.blockadobenet'
+        Set-Content "$Env:SystemRoot\System32\drivers\etc\hosts" (
+          (Get-Content "$Env:SystemRoot\System32\drivers\etc\hosts") -join "`n" -replace '(?s)#New Ver.*', ''
+      )
+
+      ipconfig /flushdns
+      Write-Host 'Removed Adobe url block list from host file'
+      
+}
+Add-Tweak 'wx.ipv46' 'Advanced - Caution' 'IPv6 - Set IPv4 as Preferred' 'Setting the IPv4 preference can have latency and security benefits on private networks where IPv6 is not configured.' {
+  Set-RegTracked 'wx.ipv46' 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' 'DisabledComponents' 32 'DWord'
+} $null -Check { (Test-RegVal 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' 'DisabledComponents' '32') }
+Add-Tweak 'wx.teredo' 'Advanced - Caution' 'Teredo - Disable' 'Teredo network tunneling is an IPv6 feature that can cause additional latency, but may cause problems with some games.' {
+  Set-RegTracked 'wx.teredo' 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' 'DisabledComponents' 1 'DWord'
+  netsh interface teredo set state disabled
+} {
+  Invoke-Undo 'wx.teredo'
+  netsh interface teredo set state default
+}
+Add-Tweak 'wx.disablesearchindexing' 'Advanced - Caution' 'Windows Search Indexing - Disable' 'Stops and disables the Windows Search service (WSearch) to cut background disk activity, mainly useful on mechanical hard drives. Warning: file searches in Explorer and the Start menu become much slower because Windows no longer maintains a search index. Undo restores the service and starts it again.' {
+  Set-ServiceTracked 'wx.disablesearchindexing' 'WSearch' 'Disabled'
+  $search = Get-Service -Name WSearch -ErrorAction SilentlyContinue
+      if ($search -and $search.StartType -eq 'Disabled' -and $search.Status -ne 'Stopped') {
+        Stop-Service -Name WSearch -Force -ErrorAction Stop
+      }
+} {
+  Invoke-Undo 'wx.disablesearchindexing'
+  $search = Get-Service -Name WSearch -ErrorAction SilentlyContinue
+      if ($search -and $search.StartType -eq 'Automatic' -and $search.Status -ne 'Running') {
+        Start-Service -Name WSearch -ErrorAction Stop
+      }
+}
+Add-Tweak 'wx.disableipv6' 'Advanced - Caution' 'IPv6 - Disable' 'Disables IPv6.' {
+  Set-RegTracked 'wx.disableipv6' 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' 'DisabledComponents' 255 'DWord'
+  Disable-NetAdapterBinding -Name * -ComponentID ms_tcpip6
+} {
+  Invoke-Undo 'wx.disableipv6'
+  Enable-NetAdapterBinding -Name * -ComponentID ms_tcpip6
+}
+Add-Tweak 'wx.batterypercentage' 'Customize Preferences' 'System Tray Battery Percentage - On' 'Shows numeric battery percentage next to the battery icon in the system tray.' {
+  Set-RegTracked 'wx.batterypercentage' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'IsBatteryPercentageEnabled' 1 'DWord'
+} $null -Check { (Test-RegVal 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'IsBatteryPercentageEnabled' '1') }
+Add-Tweak 'wx.verboselogon' 'Customize Preferences' 'Logon Verbose Mode - On' 'Show detailed messages during startup/shutdown.' {
+  Set-RegTracked 'wx.verboselogon' 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'VerboseStatus' 1 'DWord'
+} $null -Check { (Test-RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'VerboseStatus' '1') }
+Add-Tweak 'wx.newoutlook' 'Customize Preferences' 'Microsoft Outlook New Version - On' 'This will ensure the new Outlook application is used.' {
+  Set-RegTracked 'wx.newoutlook' 'HKCU:\SOFTWARE\Microsoft\Office\16.0\Outlook\Preferences' 'UseNewOutlook' 1 'DWord'
+  Set-RegTracked 'wx.newoutlook' 'HKCU:\Software\Microsoft\Office\16.0\Outlook\Options\General' 'HideNewOutlookToggle' 0 'DWord'
+  Set-RegTracked 'wx.newoutlook' 'HKCU:\Software\Policies\Microsoft\Office\16.0\Outlook\Options\General' 'DoNewOutlookAutoMigration' 0 'DWord'
+  Set-RegTracked 'wx.newoutlook' 'HKCU:\Software\Policies\Microsoft\Office\16.0\Outlook\Preferences' 'NewOutlookMigrationUserSetting' 0 'DWord'
+} $null -Check { (Test-RegVal 'HKCU:\SOFTWARE\Microsoft\Office\16.0\Outlook\Preferences' 'UseNewOutlook' '1') -and (Test-RegVal 'HKCU:\Software\Microsoft\Office\16.0\Outlook\Options\General' 'HideNewOutlookToggle' '0') -and (Test-RegVal 'HKCU:\Software\Policies\Microsoft\Office\16.0\Outlook\Options\General' 'DoNewOutlookAutoMigration' '0') -and (Test-RegVal 'HKCU:\Software\Policies\Microsoft\Office\16.0\Outlook\Preferences' 'NewOutlookMigrationUserSetting' '0') }
+Add-Tweak 'wx.scrollbars' 'Customize Preferences' 'Scrollbars Always Visible - On' 'If enabled, scrollbars will always be visible. If disabled, Windows will automatically hide scrollbars when not in use.' {
+  Set-RegTracked 'wx.scrollbars' 'HKCU:\Control Panel\Accessibility' 'DynamicScrollbars' 0 'DWord'
+} $null -Check { (Test-RegVal 'HKCU:\Control Panel\Accessibility' 'DynamicScrollbars' '0') }
+Add-Tweak 'wx.numlock' 'Customize Preferences' 'Num Lock on Startup - On' 'Toggle the Num Lock key state when your computer starts.' {
+  Set-RegTracked 'wx.numlock' 'HKU:\.Default\Control Panel\Keyboard' 'InitialKeyboardIndicators' '2' 'String'
+  Set-RegTracked 'wx.numlock' 'HKCU:\Control Panel\Keyboard' 'InitialKeyboardIndicators' '2' 'String'
+} $null -Check { (Test-RegVal 'HKU:\.Default\Control Panel\Keyboard' 'InitialKeyboardIndicators' '2') -and (Test-RegVal 'HKCU:\Control Panel\Keyboard' 'InitialKeyboardIndicators' '2') }
+Add-Tweak 'wx.standbyfix' 'Customize Preferences' 'S0 Sleep Network Connectivity - On' 'Toggles network connectivity during S0 Sleep which is low power idle in modern laptops.' {
+  Set-RegTracked 'wx.standbyfix' 'HKCU:\SOFTWARE\Policies\Microsoft\Power\PowerSettings\f15576e8-98b7-4186-b944-eafa664402d9' 'ACSettingIndex' 1 'DWord'
+} $null -Check { (Test-RegVal 'HKCU:\SOFTWARE\Policies\Microsoft\Power\PowerSettings\f15576e8-98b7-4186-b944-eafa664402d9' 'ACSettingIndex' '1') }
+Add-Tweak 'wx.s3sleep' 'Customize Preferences' 'S3 Sleep - On' 'Toggles between Modern Standby and S3 Sleep, which cuts off power to the CPU while continuing to refresh the memory.' {
+  Set-RegTracked 'wx.s3sleep' 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'PlatformAoAcOverride' 0 'DWord'
+} $null -Check { (Test-RegVal 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'PlatformAoAcOverride' '0') }
+Add-Tweak 'wx.hidesettingshome' 'Customize Preferences' 'Settings Home Page - On' 'Toggles the Home Page in the Windows Settings app.' {
+  Set-RegTracked 'wx.hidesettingshome' 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'SettingsPageVisibility' 'show:home' 'String'
+} $null -Check { (Test-RegVal 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'SettingsPageVisibility' 'show:home') }
+Add-Tweak 'wx.loginblur' 'Customize Preferences' 'Logon Screen Acrylic Blur - On' 'Toggles the acrylic blur effect on login screen background.' {
+  Set-RegTracked 'wx.loginblur' 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'DisableAcrylicBackgroundOnLogon' 0 'DWord'
+} $null -Check { (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'DisableAcrylicBackgroundOnLogon' '0') }
+Add-Tweak 'wx.disablelockscreen' 'Customize Preferences' 'Lock Screen - Disable - On' 'Skips the lock screen entirely and goes directly to the sign-in screen on boot and wake.' {
+  Set-RegTracked 'wx.disablelockscreen' 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization' 'NoLockScreen' 1 'DWord'
+} $null -Check { (Test-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization' 'NoLockScreen' '1') }
+Add-Tweak 'wx.startmenurecommendations' 'Customize Preferences' 'Start Menu Recommendations - On' 'Toggles the recommendations section in the Start Menu. WARNING: This will also disable Windows Spotlight on your Lock Screen as a side effect.' {
+  Set-RegTracked 'wx.startmenurecommendations' 'HKLM:\SOFTWARE\Microsoft\PolicyManager\current\device\Start' 'HideRecommendedSection' 0 'DWord'
+  Set-RegTracked 'wx.startmenurecommendations' 'HKLM:\SOFTWARE\Microsoft\PolicyManager\current\device\Education' 'IsEducationEnvironment' 0 'DWord'
+  Set-RegTracked 'wx.startmenurecommendations' 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'HideRecommendedSection' 0 'DWord'
+        Invoke-WinUtilExplorerUpdate -action "restart"
+      
+} {
+  Invoke-Undo 'wx.startmenurecommendations'
+        Invoke-WinUtilExplorerUpdate -action "restart"
+      
+}
+Add-Tweak 'wx.windowsnapping' 'Customize Preferences' 'Window Snapping - On' 'Toggles the window snapping feature when dragging windows.' {
+  Set-RegTracked 'wx.windowsnapping' 'HKCU:\Control Panel\Desktop' 'WindowArrangementActive' '1' 'String'
+} $null -Check { (Test-RegVal 'HKCU:\Control Panel\Desktop' 'WindowArrangementActive' '1') }
+Add-Tweak 'wx.mpo.compat' 'Customize Preferences' 'Multiplane Overlay - Disabled (compatibility)' 'Disables MPO with OverlayTestMode=5 (less aggressive). Fixes flicker on some GPUs.' {
+  Set-RegTracked 'wx.mpo.compat' 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm' 'OverlayTestMode' 5 'DWord'
+  Remove-RegTracked 'wx.mpo.compat' 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' 'DisableOverlays' } $null
+Add-Tweak 'wx.mpo.full' 'Customize Preferences' 'Multiplane Overlay - Fully disabled' 'Disables MPO with OverlayTestMode=5 and DisableOverlays=1 (more aggressive).' {
+  Set-RegTracked 'wx.mpo.full' 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm' 'OverlayTestMode' 5 'DWord'
+  Set-RegTracked 'wx.mpo.full' 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' 'DisableOverlays' 1 'DWord' } $null
+Add-Tweak 'wx.oosu' 'Advanced - Caution' 'O&O ShutUp10++ - Run' 'Downloads the official O&O ShutUp10++ and opens it so you can pick privacy settings.' {
+  $dl = Join-Path $Script:Root 'ooshutup10.exe'
+  Invoke-Download 'https://dl5.oo-software.com/files/ooshutup10/OOSU10.exe' $dl
+  Start-Process $dl } $null
+Add-Tweak 'appx.microsoft_windowsfeedbackhub' 'AppX Removal' 'Remove Feedback Hub' 'Allows users to submit bug reports, feature suggestions, and diagnostic data directly to Microsoft.' {
+  Remove-AppxPkg 'Microsoft.WindowsFeedbackHub' } {
+  Restore-AppxPkg 'Microsoft.WindowsFeedbackHub' '9NBLGGH4R32N' }
+Add-Tweak 'appx.microsoft_gethelp' 'AppX Removal' 'Remove Get Help' 'Provides access to automated troubleshooting guides, support documentation, and direct Microsoft customer assistance.' {
+  Remove-AppxPkg 'Microsoft.GetHelp' } {
+  Restore-AppxPkg 'Microsoft.GetHelp' '9PKDZBMV1H3T' }
+Add-Tweak 'appx.microsoft_outlookforwindows' 'AppX Removal' 'Remove Outlook for Windows' 'Provides modern email management, calendar scheduling, and contact organization features.' {
+  Remove-AppxPkg 'Microsoft.OutlookForWindows' } {
+  Restore-AppxPkg 'Microsoft.OutlookForWindows' '9NRX63209R7B' }
+Add-Tweak 'appx.msteams' 'AppX Removal' 'Remove Microsoft Teams' 'Facilitates instant messaging, video conferencing, file sharing, and workspace collaboration.' {
+  Remove-AppxPkg 'MSTeams' } {
+  Restore-AppxPkg 'MSTeams' 'XP8BT8DW290MPQ' }
+Add-Tweak 'appx.clipchamp_clipchamp' 'AppX Removal' 'Remove Clipchamp' 'Provides a user-friendly video editor with built-in templates, effects, and timeline editing tools.' {
+  Remove-AppxPkg 'Clipchamp.Clipchamp' } {
+  Restore-AppxPkg 'Clipchamp.Clipchamp' '9P1J8S7CCWWT' }
+Add-Tweak 'appx.microsoft_microsoftofficehub' 'AppX Removal' 'Remove Microsoft 365' 'Serves as a centralized launcher and dashboard for accessing cloud-based Microsoft 365 apps and recent documents.' {
+  Remove-AppxPkg 'Microsoft.MicrosoftOfficeHub' } {
+  Restore-AppxPkg 'Microsoft.MicrosoftOfficeHub' '9WZDNCRD29V9' }
+Add-Tweak 'appx.microsoft_zunemusic' 'AppX Removal' 'Remove Media Player' 'Plays local audio and video files with modern playlist management and casting capabilities.' {
+  Remove-AppxPkg 'Microsoft.ZuneMusic' } {
+  Restore-AppxPkg 'Microsoft.ZuneMusic' '9WZDNCRFJ3PT' }
+Add-Tweak 'appx.microsoft_bingsearch' 'AppX Removal' 'Remove Bing Search' 'Integrates Microsoft Bing search capabilities and web services directly into the operating system.' {
+  Remove-AppxPkg 'Microsoft.BingSearch' } {
+  Restore-AppxPkg 'Microsoft.BingSearch' '9NZBF4GT040C' }
+Add-Tweak 'appx.microsoftcorporationii_quickassist' 'AppX Removal' 'Remove Quick Assist' 'Enables secure remote technical support and screen sharing over an internet connection.' {
+  Remove-AppxPkg 'MicrosoftCorporationII.QuickAssist' } {
+  Restore-AppxPkg 'MicrosoftCorporationII.QuickAssist' '9P7BP5VNWKX5' }
+Add-Tweak 'appx.microsoft_windows_devhome' 'AppX Removal' 'Remove Dev Home' 'Provides a specialized dashboard for software developer environment setups, repository syncing, and hardware widgets.' {
+  Remove-AppxPkg 'Microsoft.Windows.DevHome' } {
+  Restore-AppxPkg 'Microsoft.Windows.DevHome' '9N8MHTPHNGVV' }
+Add-Tweak 'appx.microsoftwindows_crossdevice' 'AppX Removal' 'Remove Mobile Devices' 'Manages system-level background connectivity with paired mobile devices. Removing this may disable cross-device features such as phone screen mirroring, file transfer, and mobile hotspot handoff integrated into Windows Settings.' {
+  Remove-AppxPkg 'MicrosoftWindows.CrossDevice' } {
+  Restore-AppxPkg 'MicrosoftWindows.CrossDevice' '9NTXGKQ8P7N0' }
+Add-Tweak 'appx.microsoft_todos' 'AppX Removal' 'Remove To Do' 'Creates, tracks, and synchronizes personal tasks, smart lists, and daily reminders.' {
+  Remove-AppxPkg 'Microsoft.Todos' } {
+  Restore-AppxPkg 'Microsoft.Todos' '9NBLGGH5R558' }
+Add-Tweak 'appx.microsoft_powerautomatedesktop' 'AppX Removal' 'Remove Power Automate' 'Automates repetitive workflows and desktop tasks using low-code visual scripting.' {
+  Remove-AppxPkg 'Microsoft.PowerAutomateDesktop' } {
+  Restore-AppxPkg 'Microsoft.PowerAutomateDesktop' '9NFTCH6J7FHV' }
+Add-Tweak 'appx.microsoft_yourphone' 'AppX Removal' 'Remove Phone Link' 'Synchronizes text messages, phone notifications, photos, and calls from a mobile device to the desktop.' {
+  Remove-AppxPkg 'Microsoft.YourPhone' } {
+  Restore-AppxPkg 'Microsoft.YourPhone' '9NMPJ99VJBWV' }
+Add-Tweak 'appx.microsoft_microsoftstickynotes' 'AppX Removal' 'Remove Sticky Notes' 'Creates quick, floating text notes on the desktop that automatically sync across devices.' {
+  Remove-AppxPkg 'Microsoft.MicrosoftStickyNotes' } {
+  Restore-AppxPkg 'Microsoft.MicrosoftStickyNotes' '9NBLGGH4QGHW' }
+Add-Tweak 'appx.microsoft_windowssoundrecorder' 'AppX Removal' 'Remove Sound Recorder' 'Records and trims live audio inputs with simple microphone adjustment controls.' {
+  Remove-AppxPkg 'Microsoft.WindowsSoundRecorder' } {
+  Restore-AppxPkg 'Microsoft.WindowsSoundRecorder' '9WZDNCRFHWKN' }
+Add-Tweak 'appx.microsoft_windowsalarms' 'AppX Removal' 'Remove Clock' 'Features world clocks, alarms, countdown timers, stopwatches, and dedicated focus session tracking.' {
+  Remove-AppxPkg 'Microsoft.WindowsAlarms' } {
+  Restore-AppxPkg 'Microsoft.WindowsAlarms' '9WZDNCRFJ3PR' }
+Add-Tweak 'appx.microsoft_paint' 'AppX Removal' 'Remove Paint' 'Provides built-in digital sketching, basic image editing, and pixel-level graphic manipulation tools.' {
+  Remove-AppxPkg 'Microsoft.Paint' } {
+  Restore-AppxPkg 'Microsoft.Paint' '9PCFS5B6T72H' }
+Add-Tweak 'appx.microsoft_windowsnotepad' 'AppX Removal' 'Remove Notepad' 'Provides a lightweight text editor with multi-tab support for plain text files and code snippets.' {
+  Remove-AppxPkg 'Microsoft.WindowsNotepad' } {
+  Restore-AppxPkg 'Microsoft.WindowsNotepad' '9MSMLRH6LZF3' }
+Add-Tweak 'appx.microsoft_screensketch' 'AppX Removal' 'Remove Snipping Tool' 'Captures screenshots or screen recordings with built-in markup, image cropping, and optical character recognition (OCR).' {
+  Remove-AppxPkg 'Microsoft.ScreenSketch' } {
+  Restore-AppxPkg 'Microsoft.ScreenSketch' '9MZ95KL8MR0L' }
+Add-Tweak 'appx.microsoft_copilot' 'AppX Removal' 'Remove Copilot' 'Launches the Microsoft AI companion for contextual answers, creative writing assistance, and intelligent web search.' {
+  Remove-AppxPkg 'Microsoft.Copilot' } {
+  Restore-AppxPkg 'Microsoft.Copilot' '9NHT9RB2F4HD' }
+Add-Tweak 'appx.microsoft_windowscalculator' 'AppX Removal' 'Remove Calculator' 'Performs standard arithmetic, scientific operations, programming calculations, and unit conversions.' {
+  Remove-AppxPkg 'Microsoft.WindowsCalculator' } {
+  Restore-AppxPkg 'Microsoft.WindowsCalculator' '9WZDNCRFHVN5' }
+Add-Tweak 'appx.microsoft_windowscamera' 'AppX Removal' 'Remove Camera' 'Captures photographs and records video files via connected webcams or imaging hardware.' {
+  Remove-AppxPkg 'Microsoft.WindowsCamera' } {
+  Restore-AppxPkg 'Microsoft.WindowsCamera' '9WZDNCRFJBBG' }
+Add-Tweak 'appx.microsoft_windows_photos' 'AppX Removal' 'Remove Photos' 'Organizes, views, and crops local images with basic color adjustment and album creation tools.' {
+  Remove-AppxPkg 'Microsoft.Windows.Photos' } {
+  Restore-AppxPkg 'Microsoft.Windows.Photos' '9WZDNCRFJBH4' }
+Add-Tweak 'appx.microsoft_bingnews' 'AppX Removal' 'Remove News' 'Aggregates breaking news headlines, personalized article feeds, and world current events.' {
+  Remove-AppxPkg 'Microsoft.BingNews' } {
+  Restore-AppxPkg 'Microsoft.BingNews' '9WZDNCRFHVFW' }
+Add-Tweak 'appx.microsoft_bingweather' 'AppX Removal' 'Remove Weather' 'Displays local real-time weather tracking, radar maps, and historical meteorological forecasts.' {
+  Remove-AppxPkg 'Microsoft.BingWeather' } {
+  Restore-AppxPkg 'Microsoft.BingWeather' '9WZDNCRFJ3Q2' }
+Add-Tweak 'appx.microsoft_gamingapp' 'AppX Removal' 'Remove Xbox App' 'Serves as the primary gaming library manager, social community interface, and PC Game Pass dashboard.' {
+  Remove-AppxPkg 'Microsoft.GamingApp' } {
+  Restore-AppxPkg 'Microsoft.GamingApp' '9MV0B5HZVK9Z' }
+Add-Tweak 'appx.microsoft_xboxgamingoverlay' 'AppX Removal' 'Remove Xbox Game Bar' 'Provides customizable in-game status widgets, audio balancing sliders, system monitoring tools, and gameplay recording.' {
+  Remove-AppxPkg 'Microsoft.XboxGamingOverlay' } {
+  Restore-AppxPkg 'Microsoft.XboxGamingOverlay' '9NZKPSTSNW4P' }
+Add-Tweak 'appx.microsoft_xboxidentityprovider' 'AppX Removal' 'Remove Xbox Identity Provider' 'Manages Xbox network user authentication and background account validation for connected titles. Warning: removing this may break Microsoft account sign-in for non-Xbox games and apps that rely on this authentication pipeline.' {
+  Remove-AppxPkg 'Microsoft.XboxIdentityProvider' } {
+  Restore-AppxPkg 'Microsoft.XboxIdentityProvider' '9WZDNCRD1HKW' }
+Add-Tweak 'appx.microsoft_xboxspeechtotextoverlay' 'AppX Removal' 'Remove Xbox Speech To Text Overlay' 'Provides system-level live accessibility captions and voice-to-text translation for gaming chat networks.' {
+  Remove-AppxPkg 'Microsoft.XboxSpeechToTextOverlay' } {
+  Restore-AppxPkg 'Microsoft.XboxSpeechToTextOverlay' '' }
+Add-Tweak 'appx.microsoft_xbox_tcui' 'AppX Removal' 'Remove Xbox TCUI' 'Provides core account connection UI modules for single sign-on flows within game titles. Warning: removing this may break Microsoft account authentication in games and apps that do not otherwise require the Xbox app.' {
+  Remove-AppxPkg 'Microsoft.Xbox.TCUI' } {
+  Restore-AppxPkg 'Microsoft.Xbox.TCUI' '' }
+Add-Tweak 'appx.microsoft_startexperiencesapp' 'AppX Removal' 'Remove Start Experiences App' 'Powers the Windows Widgets board, delivering a personalized feed of news, weather, sports, and finance content.' {
+  Remove-AppxPkg 'Microsoft.StartExperiencesApp' } {
+  Restore-AppxPkg 'Microsoft.StartExperiencesApp' '9PC1H9VN18CM' }
+Add-Tweak 'appx.microsoft_microsoftsolitairecollection' 'AppX Removal' 'Remove Solitaire Collection' 'Bundles built-in card game modes including Klondike, Spider, FreeCell, Pyramid, and TriPeaks alongside daily challenges.' {
+  Remove-AppxPkg 'Microsoft.MicrosoftSolitaireCollection' } {
+  Restore-AppxPkg 'Microsoft.MicrosoftSolitaireCollection' '' }
+Add-Tweak 'appx.microsoft_zunevideo' 'AppX Removal' 'Remove Movies & TV' 'The default video player and storefront for purchasing or renting media.' {
+  Remove-AppxPkg 'Microsoft.ZuneVideo' } {
+  Restore-AppxPkg 'Microsoft.ZuneVideo' '9WZDNCRFJ3P2' }
+$Script:TweakCats = @('Performance & Gaming','Privacy & Telemetry','Debloat','File Explorer','Startup','Power Plans','Services','Windows Update','Network','System','Essential (WinUtil)','Customize Preferences','Advanced - Caution','AppX Removal')
 # ---- Action catalog: one-click jobs for Repair / Network / Updates / Config ---------
 $Script:Actions = New-Object System.Collections.ArrayList
 function Add-Action { param($Section,$Id,$Name,$Desc,[scriptblock]$Work,[switch]$Destructive,[switch]$NoRestore,[switch]$ReadOnly)
@@ -1118,6 +2058,199 @@ Add-Action 'Win11' 'w11.debloatiso' 'Install-time options: skip OOBE & telemetry
   $k='HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE'; Set-RegTracked 'w11.debloatiso' $k 'DisablePrivacyExperience' 1 }
 
 # ===== Windows Installation helpers (functions) =====
+# ===== v8: actions ported from WinUtil (features, fixes, panels, update profiles, DNS) =====
+Add-Action 'Config' 'cfg.f.dotnet' '.NET Framework 2, 3, 4 - Enable' 'Enables NetFx3 and NetFx4-AdvSrvs.' {
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:NetFx4-AdvSrvs /All /NoRestart" | Out-Null
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:NetFx3 /All /NoRestart" | Out-Null
+}
+Add-Action 'Config' 'cfg.f.hyperv' 'Hyper-V - Enable' 'Enables Microsoft-Hyper-V-All (Pro/Enterprise). Reboot needed.' {
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:Microsoft-Hyper-V-All /All /NoRestart" | Out-Null
+}
+Add-Action 'Config' 'cfg.f.legacymedia' 'Legacy Media Components (WMP, DirectPlay) - Enable' 'Windows Media Player, MediaPlayback, DirectPlay and legacy components.' {
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:WindowsMediaPlayer /All /NoRestart" | Out-Null
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:MediaPlayback /All /NoRestart" | Out-Null
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:DirectPlay /All /NoRestart" | Out-Null
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:LegacyComponents /All /NoRestart" | Out-Null
+}
+Add-Action 'Config' 'cfg.f.nfs' 'Network File System (NFS) - Enable' 'NFS client, infrastructure and administration tools.' {
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:ServicesForNFS-ClientOnly /All /NoRestart" | Out-Null
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:ClientForNFS-Infrastructure /All /NoRestart" | Out-Null
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:NFS-Administration /All /NoRestart" | Out-Null
+}
+Add-Action 'Config' 'cfg.f.sandbox' 'Windows Sandbox - Enable' 'Enables Containers-DisposableClientVM (Pro/Enterprise).' {
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:Containers-DisposableClientVM /All /NoRestart" | Out-Null
+}
+Add-Action 'Config' 'cfg.f.wslfeat' 'WSL features (VirtualMachinePlatform + WSL) - Enable' 'Enables the two Windows features WSL needs.' {
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:VirtualMachinePlatform /All /NoRestart" | Out-Null
+  Invoke-Proc 'dism.exe' "/Online /Enable-Feature /FeatureName:Microsoft-Windows-Subsystem-Linux /All /NoRestart" | Out-Null
+}
+Add-Action 'Config' 'cfg.f.regbackup' 'Registry Backup (daily task 12:30am) - Enable' 'Turns on periodic registry backups and schedules the RegIdleBackup task.' {
+  Set-RegTracked 'cfg.f.regbackup' 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Configuration Manager' 'EnablePeriodicBackup' 1 'DWord'
+  Set-RegTracked 'cfg.f.regbackup' 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Configuration Manager' 'BackupCount' 2 'DWord'
+  $t = Get-ScheduledTask -TaskName 'RegIdleBackup' -TaskPath '\Microsoft\Windows\Registry\' -ErrorAction SilentlyContinue
+  if ($t) { $t | Enable-ScheduledTask | Out-Null
+    $trg = New-ScheduledTaskTrigger -Daily -At 12:30am
+    Set-ScheduledTask -TaskName 'RegIdleBackup' -TaskPath '\Microsoft\Windows\Registry\' -Trigger $trg | Out-Null
+    Write-Log 'RegIdleBackup scheduled daily 12:30am.' 'OK' } else { Write-Log 'RegIdleBackup task not found on this build.' 'WARN' }
+}
+Add-Action 'Config' 'cfg.f.f8on' 'Legacy F8 Boot Recovery - Enable' 'bcdedit /set bootmenupolicy legacy' {
+  Invoke-Proc 'bcdedit.exe' '/set bootmenupolicy legacy' | Out-Null
+}
+Add-Action 'Config' 'cfg.f.f8off' 'Legacy F8 Boot Recovery - Disable' 'bcdedit /set bootmenupolicy standard' {
+  Invoke-Proc 'bcdedit.exe' '/set bootmenupolicy standard' | Out-Null
+}
+Add-Action 'Config' 'cfg.fix.autologon' 'AutoLogon - Run' 'Downloads Microsoft Sysinternals Autologon and opens it (stores the password for automatic sign-in).' {
+  $p = Join-Path $Script:Root 'autologon.exe'
+  Invoke-Download 'https://live.sysinternals.com/Autologon.exe' $p
+  Start-Process $p '/accepteula'
+}
+Add-Action 'Config' 'cfg.fix.ntp' 'NTP Server - Enable (pool.ntp.org)' 'Replaces time.windows.com with pool.ntp.org and resyncs.' {
+  Start-Service w32time -ErrorAction SilentlyContinue
+  Invoke-Proc 'w32tm.exe' '/config /update /manualpeerlist:"pool.ntp.org,0x8" /syncfromflags:MANUAL' | Out-Null
+  Restart-Service w32time
+  Invoke-Proc 'w32tm.exe' '/resync' | Out-Null
+}
+Add-Action 'Config' 'cfg.fix.scan' 'System Corruption Scan - Run' 'DISM RestoreHealth then SFC scan.' {
+  Invoke-Proc 'dism.exe' '/Online /Cleanup-Image /RestoreHealth' | Out-Null
+  Invoke-Proc 'sfc.exe' '/scannow' | Out-Null
+}
+Add-Action 'Config' 'cfg.fix.winget' 'WinGet - Reinstall' 'Re-registers / reinstalls App Installer (WinGet).' {
+  Get-AppxPackage -AllUsers Microsoft.DesktopAppInstaller | % { Add-AppxPackage -DisableDevelopmentMode -Register "$($_.InstallLocation)\AppXManifest.xml" -ErrorAction SilentlyContinue }
+  Ensure-Winget
+  Write-Log 'WinGet check complete.' 'OK'
+}
+Add-Action 'Config' 'cfg.panel.computer' 'Computer Management (legacy panel)' 'Opens the classic Computer Management window.' {
+  Start-Process 'compmgmt.msc'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.control' 'Control Panel (legacy panel)' 'Opens the classic Control Panel window.' {
+  Start-Process 'control'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.mouse' 'Mouse Properties (legacy panel)' 'Opens the classic Mouse Properties window.' {
+  Start-Process 'main.cpl'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.network' 'Network Connections (legacy panel)' 'Opens the classic Network Connections window.' {
+  Start-Process 'ncpa.cpl'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.power' 'Power Panel (legacy panel)' 'Opens the classic Power Panel window.' {
+  Start-Process 'powercfg.cpl'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.printer' 'Printer Panel (legacy panel)' 'Opens the classic Printer Panel window.' {
+  Start-Process 'shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.programs' 'Programs and Features (legacy panel)' 'Opens the classic Programs and Features window.' {
+  Start-Process 'appwiz.cpl'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.region' 'Region (legacy panel)' 'Opens the classic Region window.' {
+  Start-Process 'intl.cpl'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.security' 'Security and Maintenance (legacy panel)' 'Opens the classic Security and Maintenance window.' {
+  Start-Process 'wscui.cpl'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.sound' 'Sound Settings (legacy panel)' 'Opens the classic Sound Settings window.' {
+  Start-Process 'mmsys.cpl'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.system' 'System Properties (legacy panel)' 'Opens the classic System Properties window.' {
+  Start-Process 'sysdm.cpl'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.timedate' 'Time and Date (legacy panel)' 'Opens the classic Time and Date window.' {
+  Start-Process 'timedate.cpl'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.firewall' 'Windows Defender Firewall (legacy panel)' 'Opens the classic Windows Defender Firewall window.' {
+  Start-Process 'firewall.cpl'
+} -ReadOnly
+Add-Action 'Config' 'cfg.panel.restore' 'Windows Restore (legacy panel)' 'Opens the classic Windows Restore window.' {
+  Start-Process 'rstrui.exe'
+} -ReadOnly
+Add-Action 'Config' 'cfg.psprofile.install' 'CTT PowerShell Profile - Install (PowerShell 7)' 'Installs PowerShell 7 if needed, then runs the Chris Titus PowerShell profile setup.' {
+  $pw = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
+  if (-not $pw) { Ensure-Winget; Invoke-Proc 'winget.exe' 'install -e --id Microsoft.PowerShell --silent --accept-source-agreements --accept-package-agreements' | Out-Null
+    $pw = (Get-Command pwsh -ErrorAction SilentlyContinue).Source; if (-not $pw -and (Test-Path "$env:ProgramFiles\PowerShell\7\pwsh.exe")) { $pw = "$env:ProgramFiles\PowerShell\7\pwsh.exe" } }
+  if (-not $pw) { throw 'PowerShell 7 could not be installed.' }
+  Invoke-Proc $pw '-NoProfile -NonInteractive -Command "irm https://github.com/ChrisTitusTech/powershell-profile/raw/main/setup.ps1 | iex"' | Out-Null
+}
+Add-Action 'Config' 'cfg.psprofile.remove' 'CTT PowerShell Profile - Remove' 'Removes the CTT profile files from your PowerShell profile folders.' {
+  foreach ($f in @($PROFILE.CurrentUserAllHosts, "$HOME\Documents\PowerShell\Microsoft.PowerShell_profile.ps1", "$HOME\Documents\PowerShell\profile.ps1")) {
+    if ($f -and (Test-Path $f)) { Copy-Item $f "$f.sysprepx.bak" -Force; Remove-Item $f -Force; Write-Log "Removed $f (backup: $f.sysprepx.bak)" 'OK' } }
+} -Destructive
+Add-Action 'Config' 'cfg.ssh' 'OpenSSH Server - Enable' 'Installs OpenSSH Server, starts sshd/ssh-agent, opens port 22 and prepares administrators_authorized_keys.' {
+  if ((Get-WindowsCapability -Name OpenSSH.Server -Online).State -ne 'Installed') { Write-Log 'Installing OpenSSH Server (this takes a while)...'; Add-WindowsCapability -Name OpenSSH.Server -Online | Out-Null }
+  Set-Service -Name sshd -StartupType Automatic; Start-Service sshd
+  Set-Service -Name ssh-agent -StartupType Automatic; Start-Service ssh-agent
+  if (-not (Get-NetFirewallRule -Name 'sshd' -ErrorAction SilentlyContinue)) { New-NetFirewallRule -Name sshd -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null }
+  $d = Join-Path $env:ProgramData 'ssh'; $k = Join-Path $d 'administrators_authorized_keys'
+  if (-not (Test-Path $d)) { New-Item $d -ItemType Directory -Force | Out-Null }
+  if (-not (Test-Path $k)) { New-Item $k -ItemType File -Force | Out-Null }
+  $acl = Get-Acl $k; $acl.SetAccessRuleProtection($true,$false); foreach ($r in @($acl.Access)) { [void]$acl.RemoveAccessRule($r) }
+  foreach ($sid in 'S-1-5-32-544','S-1-5-18') { [void]$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid),'FullControl','Allow')) }
+  Set-Acl $k $acl
+  Write-Log "OpenSSH enabled. Add public keys to $k" 'OK'
+}
+Add-Action 'Updates' 'upd.prof.rec' 'Update profile: Recommended' 'Defers feature updates 365 days, quality updates 4 days, excludes drivers, notifies before install. (Pro/Enterprise/Education)' {
+  $wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'; $au = "$wu\AU"
+  $id = 'upd.prof.rec'
+  Remove-RegTracked $id $au 'NoAutoUpdate'; Remove-RegTracked $id 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DeliveryOptimization\Config' 'DODownloadMode'
+  Remove-RegTracked $id $wu 'DisableWindowsUpdateAccess'
+  Set-Service BITS -StartupType Manual; Set-Service wuauserv -StartupType Manual; Set-Service UsoSvc -StartupType Automatic; Start-Service UsoSvc -ErrorAction SilentlyContinue
+  foreach ($t in '\Microsoft\Windows\InstallService\*','\Microsoft\Windows\UpdateOrchestrator\*','\Microsoft\Windows\UpdateAssistant\*','\Microsoft\Windows\WaaSMedic\*','\Microsoft\Windows\WindowsUpdate\*','\Microsoft\WindowsUpdate\*') { Get-ScheduledTask -TaskPath $t -ErrorAction SilentlyContinue | Enable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null }
+  Set-RegTracked $id 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Device Metadata' 'PreventDeviceMetadataFromNetwork' 1 'DWord'
+  $ds = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching'
+  Set-RegTracked $id $ds 'DontPromptForWindowsUpdate' 1 'DWord'; Set-RegTracked $id $ds 'DontSearchWindowsUpdate' 1 'DWord'; Set-RegTracked $id $ds 'DriverUpdateWizardWuSearchEnabled' 0 'DWord'
+  Set-RegTracked $id $wu 'ExcludeWUDriversInQualityUpdate' 1 'DWord'
+  Set-RegTracked $id $wu 'DeferFeatureUpdates' 1 'DWord'; Set-RegTracked $id $wu 'DeferFeatureUpdatesPeriodInDays' 365 'DWord'
+  Set-RegTracked $id $wu 'DeferQualityUpdates' 1 'DWord'; Set-RegTracked $id $wu 'DeferQualityUpdatesPeriodInDays' 4 'DWord'
+  Remove-RegTracked $id $au 'NoAutoRebootWithLoggedOnUsers'
+  Set-RegTracked $id $au 'AUOptions' 3 'DWord'; Set-RegTracked $id $au 'AUPowerManagement' 0 'DWord'
+  Write-Log 'Recommended update profile applied. Restart Windows.' 'OK'
+}
+Add-Action 'Updates' 'upd.prof.def' 'Update profile: Windows Default (restore)' 'Removes the update policies SysPrepX applied and restores service startup types and scheduled tasks.' {
+  $vals = @(
+    @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU', @('NoAutoUpdate','AUOptions','NoAutoRebootWithLoggedOnUsers','AUPowerManagement')),
+    @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate', @('ExcludeWUDriversInQualityUpdate','DeferFeatureUpdates','DeferFeatureUpdatesPeriodInDays','DeferQualityUpdates','DeferQualityUpdatesPeriodInDays')),
+    @('HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings', @('BranchReadinessLevel','DeferFeatureUpdatesPeriodInDays','DeferQualityUpdatesPeriodInDays')),
+    @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\Device Metadata', @('PreventDeviceMetadataFromNetwork')),
+    @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\DriverSearching', @('DontPromptForWindowsUpdate','DontSearchWindowsUpdate','DriverUpdateWizardWuSearchEnabled')),
+    @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DeliveryOptimization\Config', @('DODownloadMode')))
+  foreach ($v in $vals) { foreach ($n in $v[1]) { Remove-ItemProperty -Path $v[0] -Name $n -ErrorAction SilentlyContinue } }
+  Set-Service BITS -StartupType Manual; Set-Service wuauserv -StartupType Manual; Set-Service UsoSvc -StartupType Automatic; Start-Service UsoSvc -ErrorAction SilentlyContinue
+  try { if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc' -Name Start -ErrorAction SilentlyContinue).Start -ne 3) { Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc' -Name Start -Type DWord -Value 3 -ErrorAction Stop } } catch { Write-Log 'WaaSMedicSvc could not be restored (protected).' 'WARN' }
+  foreach ($t in '\Microsoft\Windows\InstallService\*','\Microsoft\Windows\UpdateOrchestrator\*','\Microsoft\Windows\UpdateAssistant\*','\Microsoft\Windows\WaaSMedic\*','\Microsoft\Windows\WindowsUpdate\*','\Microsoft\WindowsUpdate\*') { Get-ScheduledTask -TaskPath $t -ErrorAction SilentlyContinue | Enable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null }
+  Write-Log 'Windows Update settings restored to default. Restart Windows.' 'OK'
+}
+Add-Action 'Updates' 'upd.prof.dis' 'Update profile: Disable Updates (advanced)' 'Disables automatic updates policy, stops update services and tasks and clears downloaded update files. Security updates will NOT install.' {
+  $au = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'; $id = 'upd.prof.dis'
+  Set-RegTracked $id $au 'NoAutoUpdate' 1 'DWord'; Set-RegTracked $id $au 'AUOptions' 1 'DWord'
+  Set-RegTracked $id 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DeliveryOptimization\Config' 'DODownloadMode' 0 'DWord'
+  foreach ($s in 'BITS','wuauserv','UsoSvc') { Stop-Service $s -Force -ErrorAction SilentlyContinue; Set-Service $s -StartupType Disabled }
+  Remove-Item "$env:SystemRoot\SoftwareDistribution\*" -Recurse -Force -ErrorAction SilentlyContinue
+  foreach ($t in '\Microsoft\Windows\InstallService\*','\Microsoft\Windows\UpdateOrchestrator\*','\Microsoft\Windows\UpdateAssistant\*','\Microsoft\Windows\WaaSMedic\*','\Microsoft\Windows\WindowsUpdate\*','\Microsoft\WindowsUpdate\*') { Get-ScheduledTask -TaskPath $t -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null }
+  Write-Log 'Windows Update disabled. Use "Windows Default (restore)" to undo.' 'WARN'
+} -Destructive
+Add-Action 'Network' 'net.dns.cloudflare_malware' 'DNS: Cloudflare Malware' 'Sets DNS to 1.1.1.2 / 1.0.0.2 on all active adapters.' {
+  $ad = Get-NetAdapter | ? Status -eq 'Up'
+  foreach ($a in $ad) { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('1.1.1.2','1.0.0.2','2606:4700:4700::1112','2606:4700:4700::1002') -ErrorAction SilentlyContinue }
+  Clear-DnsClientCache; Write-Log "DNS set to Cloudflare Malware on $(@($ad).Count) adapter(s)." 'OK'
+}
+Add-Action 'Network' 'net.dns.cloudflare_malware_adult' 'DNS: Cloudflare Malware Adult' 'Sets DNS to 1.1.1.3 / 1.0.0.3 on all active adapters.' {
+  $ad = Get-NetAdapter | ? Status -eq 'Up'
+  foreach ($a in $ad) { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('1.1.1.3','1.0.0.3','2606:4700:4700::1113','2606:4700:4700::1003') -ErrorAction SilentlyContinue }
+  Clear-DnsClientCache; Write-Log "DNS set to Cloudflare Malware Adult on $(@($ad).Count) adapter(s)." 'OK'
+}
+Add-Action 'Network' 'net.dns.open_dns' 'DNS: Open DNS' 'Sets DNS to 208.67.222.222 / 208.67.220.220 on all active adapters.' {
+  $ad = Get-NetAdapter | ? Status -eq 'Up'
+  foreach ($a in $ad) { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('208.67.222.222','208.67.220.220','2620:119:35::35','2620:119:53::53') -ErrorAction SilentlyContinue }
+  Clear-DnsClientCache; Write-Log "DNS set to Open DNS on $(@($ad).Count) adapter(s)." 'OK'
+}
+Add-Action 'Network' 'net.dns.adguard_ads_trackers' 'DNS: AdGuard Ads Trackers' 'Sets DNS to 94.140.14.14 / 94.140.15.15 on all active adapters.' {
+  $ad = Get-NetAdapter | ? Status -eq 'Up'
+  foreach ($a in $ad) { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('94.140.14.14','94.140.15.15','2a10:50c0::ad1:ff','2a10:50c0::ad2:ff') -ErrorAction SilentlyContinue }
+  Clear-DnsClientCache; Write-Log "DNS set to AdGuard Ads Trackers on $(@($ad).Count) adapter(s)." 'OK'
+}
+Add-Action 'Network' 'net.dns.adguard_ads_trackers_malware_adult' 'DNS: AdGuard Ads Trackers Malware Adult' 'Sets DNS to 94.140.14.15 / 94.140.15.16 on all active adapters.' {
+  $ad = Get-NetAdapter | ? Status -eq 'Up'
+  foreach ($a in $ad) { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('94.140.14.15','94.140.15.16','2a10:50c0::bad1:ff','2a10:50c0::bad2:ff') -ErrorAction SilentlyContinue }
+  Clear-DnsClientCache; Write-Log "DNS set to AdGuard Ads Trackers Malware Adult on $(@($ad).Count) adapter(s)." 'OK'
+}
+
 function Ensure-Winget {
     if (Get-Command winget.exe -ErrorAction SilentlyContinue) { return }
     Write-Log 'Installing winget (App Installer)...' 
@@ -1694,6 +2827,8 @@ function Get-AnyBurnExe { foreach ($p in "$env:ProgramFiles\AnyBurn\AnyBurn.exe"
        <TextBlock x:Name="SearchHint" Text="Search" Foreground="#FF5C6780" IsHitTestVisible="False" VerticalAlignment="Center" Margin="36,0,0,0" FontSize="13"/>
        <Border HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" CornerRadius="5" BorderBrush="#FF2A3448" BorderThickness="1" Padding="6,1" IsHitTestVisible="False"><TextBlock Text="Ctrl K" Foreground="#FF7C879C" FontSize="10.5"/></Border></Grid></Border>
      <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+      <Button x:Name="BtnFont" Style="{StaticResource WinBtn}" ToolTip="Font / UI scaling"><TextBlock Text="Aa" Foreground="#FF9AA6BD" FontSize="12.5" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"/></Button>
+      <Button x:Name="BtnSettings" Style="{StaticResource WinBtn}" ToolTip="Settings: import / export / report / about"><Path Data="M0,1 L12,1 M0,6 L12,6 M0,11 L12,11" Stroke="#FF9AA6BD" StrokeThickness="1.6"/></Button>
       <Button x:Name="BtnMin" Style="{StaticResource WinBtn}"><Path Data="M0,0 L11,0" Stroke="#FF9AA6BD" StrokeThickness="1.6" Margin="0,8,0,0"/></Button>
       <Button x:Name="BtnMax" Style="{StaticResource WinBtn}"><Rectangle Width="10" Height="10" Stroke="#FF9AA6BD" StrokeThickness="1.5" RadiusX="2" RadiusY="2"/></Button>
       <Button x:Name="BtnClose" Style="{StaticResource WinBtnClose}"><Path Data="M0,0 L10,10 M10,0 L0,10" Stroke="#FFC9D1E0" StrokeThickness="1.6"/></Button>
@@ -1720,6 +2855,7 @@ function Get-AnyBurnExe { foreach ($p in "$env:ProgramFiles\AnyBurn\AnyBurn.exe"
        <Button x:Name="BtnExpand" Style="{StaticResource Neon}" Content="Expand all"/>
        <Button x:Name="BtnShowInstalled" Style="{StaticResource Neon}" Content="Show installed apps"/>
        <Button x:Name="BtnSelCount" Style="{StaticResource Neon}" Content="Selected apps: 0" IsHitTestVisible="False"/>
+       <TextBlock Text="FOSS = free and open-source software" Foreground="#FF34D399" FontSize="10.5" Margin="4,12,0,0" TextWrapping="Wrap"/>
       </StackPanel></Border>
      <Border Grid.Column="1" CornerRadius="12" BorderBrush="#FF1B2332" BorderThickness="1" Background="{StaticResource Panel}">
       <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="8"><StackPanel x:Name="AppHost"/></ScrollViewer></Border></Grid>
@@ -1736,6 +2872,9 @@ function Get-AnyBurnExe { foreach ($p in "$env:ProgramFiles\AnyBurn\AnyBurn.exe"
        <Button x:Name="BtnPresetMin" Style="{StaticResource Neon}" Content="Minimal"/>
        <Button x:Name="BtnPresetGame" Style="{StaticResource Neon}" Content="Gaming"/>
        <Button x:Name="BtnPresetPriv" Style="{StaticResource Neon}" Content="Privacy"/>
+       <Button x:Name="BtnPresetAdv" Style="{StaticResource Neon}" Content="Advanced"/>
+       <Button x:Name="BtnSelInstalled" Style="{StaticResource Neon}" Content="Select installed tweaks"/>
+       <Button x:Name="BtnPresetAppx" Style="{StaticResource Neon}" Content="AppX removal (default set)"/>
        <Button x:Name="BtnClearTweaks" Style="{StaticResource Neon}" Content="Clear selection"/>
        <Button x:Name="BtnTwCount" Style="{StaticResource Neon}" Content="Selected: 0" IsHitTestVisible="False" Margin="0,14,0,0"/>
       </StackPanel></Border>
@@ -1976,7 +3115,7 @@ $Script:AppChecks = @(); $Script:AppSections = @{}
 foreach ($cat in $Script:AppCats) {
     $items = @($Script:Apps | ? Cat -eq $cat); if (-not $items) { continue }
     $hdr = New-Header $cat; $wp = New-Object Windows.Controls.WrapPanel
-    foreach ($a in $items) { $c = New-CardCheck $a.Name $a.Winget $a $a.Name (Get-IconDomain $a.Name $a.Winget); $c.Add_Checked({ Update-Counts }); $c.Add_Unchecked({ Update-Counts }); $wp.Children.Add($c) | Out-Null; $Script:AppChecks += $c }
+    foreach ($a in $items) { $sub = if ($Script:FossIds -contains $a.Winget) { "FOSS  |  $($a.Winget)" } else { $a.Winget }; $c = New-CardCheck $a.Name $sub $a $a.Name (Get-IconDomain $a.Name $a.Winget); $c.Add_Checked({ Update-Counts }); $c.Add_Unchecked({ Update-Counts }); $wp.Children.Add($c) | Out-Null; $Script:AppChecks += $c }
     $ui.AppHost.Children.Add($hdr) | Out-Null; $ui.AppHost.Children.Add($wp) | Out-Null
     $Script:AppSections[$cat] = @{Header=$hdr;Panel=$wp}
 }
@@ -2309,6 +3448,84 @@ $ui.BtnLogToggle.Add_Click({ if ($ui.LogBox.Visibility -eq 'Visible') { $ui.LogB
 $Script:Win.Add_PreviewKeyDown({ param($s,$e)
     if ($e.Key -eq 'K' -and ([Windows.Input.Keyboard]::Modifiers -band [Windows.Input.ModifierKeys]::Control)) {
         $e.Handled = $true; if ($Script:CurrentTab -eq 'NavLibrary') { [void]$ui.LibSearch.Focus() } else { [void]$ui.Search.Focus() } } })
+
+# ===== v8 additions: extra presets, select-installed, settings menu, font scaling =====
+function Add-TweakTicks { param([string[]]$Ids) $Script:TweakChecks | % { if ($_.Tag.Id -in $Ids) { $_.IsChecked = $true } } }
+$ui.BtnPresetStd.Add_Click({ Add-TweakTicks @('wx.consumerfeatures','wx.disableexplorerautodiscovery','wx.wpbt','wx.services','wx.endtaskontaskbar') })
+$ui.BtnPresetMin.Add_Click({ Add-TweakTicks @('wx.consumerfeatures','wx.wpbt','wx.services') })
+$ui.BtnPresetAdv.Add_Click({ Set-Preset @('wx.consumerfeatures','wx.disableexplorerautodiscovery','wx.wpbt','wx.services','wx.endtaskontaskbar','wx.disablestoresearch','wx.revertstartmenu','wx.windowsai','priv.activity','priv.location','priv.telemetry','wu.p2p','debloat.widgets','debloat.onedrive','exp.classicmenu') @() })
+$ui.BtnPresetAppx.Add_Click({ Set-Preset @('appx.microsoft_windowsfeedbackhub','appx.microsoft_gethelp','appx.microsoft_microsoftofficehub','appx.microsoft_windowscalculator','appx.clipchamp_clipchamp','appx.microsoft_windowsalarms','appx.microsoftcorporationii_quickassist','appx.microsoft_windowssoundrecorder','appx.microsoft_microsoftstickynotes','appx.microsoft_todos','appx.microsoft_microsoftsolitairecollection','appx.microsoft_powerautomatedesktop','appx.microsoft_windows_devhome','appx.microsoft_bingweather','appx.microsoft_startexperiencesapp','appx.microsoft_bingnews','appx.microsoft_copilot','appx.microsoft_bingsearch') @() })
+$ui.BtnSelInstalled.Add_Click({
+    $n = 0; $Script:TweakChecks | % { $c = $_; $t = $c.Tag
+        if ($t.Check) { $on = $false; try { $on = [bool](& $t.Check) } catch {}; $c.IsChecked = $on; if ($on) { $n++ } } else { $c.IsChecked = $false } }
+    Write-Log "$n tweak(s) detected as already applied and ticked (only registry-based tweaks can be detected)." 'OK' })
+
+# font / UI scaling
+function Set-UiScale { param([double]$Scale)
+    $child = $ui.RootBorder.Child
+    if ($child) { $child.LayoutTransform = New-Object Windows.Media.ScaleTransform($Scale,$Scale) }
+    Set-ConfigValue 'UiScale' $Scale
+    Write-Log ("UI scale set to {0:P0}" -f $Scale) }
+$ui.BtnFont.Add_Click({
+    $cm = New-Object Windows.Controls.ContextMenu
+    $h = New-Object Windows.Controls.MenuItem; $h.Header = 'Font / UI scaling'; $h.IsEnabled = $false; [void]$cm.Items.Add($h)
+    foreach ($p in 80,90,100,110,120,130,150) {
+        $mi = New-Object Windows.Controls.MenuItem; $mi.Header = "$p%"; $mi.Tag = $p
+        $mi.Add_Click({ param($s,$e) Set-UiScale ([double]$s.Tag / 100) }); [void]$cm.Items.Add($mi) }
+    $cm.PlacementTarget = $ui.BtnFont; $cm.IsOpen = $true })
+try { $sc = (Get-Config).UiScale; if ($sc -and [double]$sc -ge 0.7 -and [double]$sc -le 1.6) { $ui.RootBorder.Child.LayoutTransform = New-Object Windows.Media.ScaleTransform([double]$sc,[double]$sc) } } catch {}
+
+# settings menu: import / export / environment report / about / documentation
+function Export-SpxSelection {
+    $dlg = New-Object Windows.Forms.SaveFileDialog; $dlg.Filter = 'SysPrepX selection (*.json)|*.json'; $dlg.FileName = 'SysPrepX-selection.json'
+    if ($dlg.ShowDialog() -ne 'OK') { return }
+    $o = [ordered]@{ Version = $Script:Version; Manager = (Get-Manager)
+        Apps = @(Get-SelectedApps | % Winget); Tweaks = @($Script:TweakChecks | ? IsChecked | % { $_.Tag.Id }) }
+    $o | ConvertTo-Json -Depth 4 | Set-Content $dlg.FileName -Encoding UTF8
+    Write-Log "Selection exported to $($dlg.FileName)" 'OK' }
+function Import-SpxSelection {
+    $dlg = New-Object Windows.Forms.OpenFileDialog; $dlg.Filter = 'SysPrepX selection (*.json)|*.json|All files|*.*'
+    if ($dlg.ShowDialog() -ne 'OK') { return }
+    try { $o = Get-Content $dlg.FileName -Raw | ConvertFrom-Json } catch { Write-Log "Could not read $($dlg.FileName): $_" 'ERROR'; return }
+    $a = 0; $t = 0
+    foreach ($c in $Script:AppChecks) { $on = (@($o.Apps) -contains $c.Tag.Winget); $c.IsChecked = $on; if ($on) { $a++ } }
+    foreach ($c in $Script:TweakChecks) { $on = (@($o.Tweaks) -contains $c.Tag.Id); $c.IsChecked = $on; if ($on) { $t++ } }
+    if ($o.Manager -eq 'Chocolatey') { $ui.PmChoco.IsChecked = $true } else { $ui.PmWinget.IsChecked = $true }
+    Write-Log "Imported selection: $a app(s), $t tweak(s). Nothing was applied - review and press Install/Apply." 'OK' }
+function New-EnvReport {
+    $dir = Join-Path $Script:Root 'reports'; $null = New-Item -ItemType Directory -Force $dir
+    $f = Join-Path $dir ("env_{0:yyyyMMdd_HHmmss}.txt" -f (Get-Date))
+    $os = Get-CimInstance Win32_OperatingSystem; $cpu = Get-CimInstance Win32_Processor | Select -First 1; $cs = Get-CimInstance Win32_ComputerSystem
+    $L = New-Object System.Collections.ArrayList
+    [void]$L.Add("SysPrepX environment report  v$Script:Version  $(Get-Date -f s)")
+    [void]$L.Add("User: $Script:UserName"); [void]$L.Add("OS: $($os.Caption) $($os.Version) build $($os.BuildNumber) ($($os.OSArchitecture))")
+    [void]$L.Add("Machine: $($cs.Manufacturer) $($cs.Model)"); [void]$L.Add("CPU: $($cpu.Name.Trim()) ($($cpu.NumberOfCores) cores)")
+    [void]$L.Add("RAM: {0:N1} GB" -f ($cs.TotalPhysicalMemory/1GB))
+    Get-CimInstance Win32_VideoController | % { [void]$L.Add("GPU: $($_.Name)  driver $($_.DriverVersion)") }
+    Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | % { [void]$L.Add(("Disk {0} {1:N1} GB free of {2:N1} GB" -f $_.DeviceID,($_.FreeSpace/1GB),($_.Size/1GB))) }
+    [void]$L.Add("PowerShell: $($PSVersionTable.PSVersion)")
+    try { [void]$L.Add("WinGet: " + ((& winget.exe --version 2>$null) -join ' ')) } catch { [void]$L.Add('WinGet: not found') }
+    [void]$L.Add("Chocolatey: " + $(if (Get-Command choco -ErrorAction SilentlyContinue) { 'installed' } else { 'not installed' }))
+    [void]$L.Add("Tracked tweak changes (undo entries): $(@(Get-UndoStore).Count)")
+    [void]$L.Add(''); [void]$L.Add('--- recent log ---'); try { Get-Content $Script:LogFile -Tail 60 | % { [void]$L.Add($_) } } catch {}
+    $L | Set-Content $f -Encoding UTF8; Write-Log "Environment report saved: $f" 'OK'; Start-Process notepad.exe $f }
+$ui.BtnSettings.Add_Click({
+    $cm = New-Object Windows.Controls.ContextMenu
+    $items = @(
+        @{ H='Import selection...'; A={ Import-SpxSelection } },
+        @{ H='Export selection...'; A={ Export-SpxSelection } },
+        @{ H='-' },
+        @{ H='Export environment report'; A={ Invoke-Gated -Title 'Export environment report' -Summary 'Collects system information into a text file in the SysPrepX folder.' -NoRestorePoint -Work { New-EnvReport } } },
+        @{ H='Open logs folder'; A={ Start-Process $Script:LogDir } },
+        @{ H='-' },
+        @{ H='About'; A={ [void](Show-Dialog -Title 'About SysPrepX' -Message "SysPrepX v$Script:Version`nYour own all-in-one Windows utility: install apps, tweak, repair, build install media.`nEvery change asks for your Windows password and creates a restore point first.`nLogs: $Script:LogDir") } },
+        @{ H='Documentation'; A={ [void](Show-Dialog -Title 'Quick guide' -Message "Install: tick apps, choose WinGet or Chocolatey, press Install / Upgrade.`nTweaks: pick a preset or tick tweaks, Apply. Undo restores previous values.`nConfig / Updates / Network / Repair: click a card, confirm, enter your password.`nOffice / Windows: choose product and language, download or install.`nMy Library: scan your drive for ISOs, installers, archives and torrents.") } } )
+    foreach ($i in $items) {
+        if ($i.H -eq '-') { [void]$cm.Items.Add((New-Object Windows.Controls.Separator)); continue }
+        $mi = New-Object Windows.Controls.MenuItem; $mi.Header = $i.H; $mi.Tag = $i.A
+        $mi.Add_Click({ param($s,$e) & $s.Tag }); [void]$cm.Items.Add($mi) }
+    $cm.PlacementTarget = $ui.BtnSettings; $cm.IsOpen = $true })
+
 Switch-Tab 'NavInstall'; Update-Counts
 
 # ---- Startup log ----
